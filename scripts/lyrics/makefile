@@ -13,9 +13,11 @@ test: node_modules
 	npx tsc
 
 
-# Fill in missing lyrics, e.g. `make fetch PLAYLIST=18b05d3fed1a71d0`.
+# Fill in missing lyrics, e.g. `make fetch PLAYLIST=18b05d3fed1a71d0`
+# or `make fetch ARTIST="Red Hot Chili Peppers"`.
 # Extra flags go in ARGS, e.g. ARGS="--dry-run --sources lrclib".
 .PHONY: fetch
 fetch: node_modules
-	@test -n "$(PLAYLIST)" || (echo "Usage: make fetch PLAYLIST=<id> [ARGS=...]" && exit 1)
-	node src/main.ts $(PLAYLIST) $(ARGS)
+	@test -n "$(PLAYLIST)$(ARTIST)" || \
+		(echo "Usage: make fetch (PLAYLIST=<id> | ARTIST=<name>) [ARGS=...]" && exit 1)
+	node src/main.ts $(if $(ARTIST),--artist "$(ARTIST)",$(PLAYLIST)) $(ARGS)

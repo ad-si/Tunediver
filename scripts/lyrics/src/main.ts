@@ -1,9 +1,9 @@
-// Fill in missing lyrics for the tracks of a Tunediver playlist.
+// Fill in missing lyrics for the tracks of a Tunediver playlist or artist.
 //
 // Looks every track without lyrics up in each source in turn (LRCLIB, then
 // Genius), writes the first hit into the file's tags, rescans the library,
 // and checks that the server sees the lyrics and unchanged artists.
-// Lookups are cached per playlist, so interrupted runs resume where they
+// Lookups are cached per playlist/artist, so interrupted runs resume where they
 // stopped. Lyrics are never printed.
 
 import fs from "node:fs"
@@ -19,9 +19,10 @@ import type { Lookup, LyricsSource } from "./types.ts"
 // file path → source name → lookup
 type Cache = Record<string, Record<string, Lookup>>
 
-const usage = `Usage: node src/main.ts <playlist-id> [options]
+const usage = `Usage: node src/main.ts (<playlist-id> | --artist <name>) [options]
 
 Options:
+  --artist <name>     Process all tracks of this artist instead of a playlist
   --server <url>      Tunediver server (default: http://127.0.0.1:7313)
   --sources <list>    Comma-separated, in priority order (default: lrclib,genius)
   --cache <dir>       Lookup cache directory (default: ./lyrics-cache)
@@ -40,6 +41,7 @@ function parseCli() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      artist: { type: "string" },
       server: { type: "string", default: "http://127.0.0.1:7313" },
       sources: { type: "string", default: "lrclib,genius" },
       cache: { type: "string", default: "lyrics-cache" },
@@ -47,7 +49,7 @@ function parseCli() {
       help: { type: "boolean", default: false },
     },
   })
-  if (values.help || positionals.length !== 1) {
+  if (values.help || positionals.length !== (values.artist === undefined ? 1 : 0)) {
     console.log(usage)
     process.exit(values.help ? 0 : 1)
   }
@@ -57,13 +59,29 @@ function parseCli() {
     console.error(`Unknown source(s): ${unknown.join(", ")}`)
     process.exit(1)
   }
+  const target: Target = values.artist === undefined
+    ? { kind: "playlist", id: positionals[0] }
+    : { kind: "artist", name: values.artist }
+  const cacheName = target.kind === "playlist"
+    ? target.id
+    : "artist-" + target.name.replace(/[^\p{L}\p{N}]+/gu, "-")
   return {
-    playlistId: positionals[0],
+    target,
     server: values.server,
     sources,
-    cacheFile: path.join(values.cache, `${positionals[0]}.json`),
+    cacheFile: path.join(values.cache, `${cacheName}.json`),
     dryRun: values["dry-run"],
   }
+}
+
+type Target =
+  | { kind: "playlist", id: string }
+  | { kind: "artist", name: string }
+
+function targetSongs(server: Tunediver, target: Target): Promise<Song[]> {
+  return target.kind === "playlist"
+    ? server.playlistSongs(target.id)
+    : server.artistSongs(target.name)
 }
 
 function loadCache(file: string): Cache {
@@ -133,7 +151,7 @@ async function main(): Promise<void> {
   const server = new Tunediver(options.server)
   const cache = loadCache(options.cacheFile)
 
-  const before = await server.playlistSongs(options.playlistId)
+  const before = await targetSongs(server, options.target)
   const missing = before.filter(song => !song.hasLyrics)
   console.log(`${before.length} tracks, ${missing.length} without lyrics`)
 
@@ -167,7 +185,7 @@ async function main(): Promise<void> {
   console.log("Rescanning library")
   await server.reload()
   const after = new Map(
-    (await server.playlistSongs(options.playlistId)).map(song => [song.path, song]),
+    (await targetSongs(server, options.target)).map(song => [song.path, song]),
   )
   let problems = 0
   for (const song of missing.filter(song => written.has(song.path))) {

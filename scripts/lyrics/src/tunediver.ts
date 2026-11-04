@@ -2,9 +2,13 @@
 
 import type { Track } from "./types.ts"
 
-interface PlaylistEntry {
+// A reference to a song as listed by playlists and artists
+interface SongRef {
   artist_slug: string,
   slug: string,
+}
+
+interface PlaylistEntry extends SongRef {
   available: boolean,
 }
 
@@ -49,10 +53,20 @@ export class Tunediver {
     const playlist = await this.request<{ tracks: PlaylistEntry[] }>(
       `/playlists/${encodeURIComponent(playlistId)}`,
     )
+    return this.songDetails(playlist.tracks.filter(entry => entry.available))
+  }
+
+  // Every track the artist is credited on, deduplicated by file path
+  async artistSongs(artist: string): Promise<Song[]> {
+    return this.songDetails(
+      await this.request<SongRef[]>(`/artists/${encodeURIComponent(artist)}/songs`),
+    )
+  }
+
+  async songDetails(refs: SongRef[]): Promise<Song[]> {
     const songs = new Map<string, Song>()
-    const entries = playlist.tracks.filter(entry => entry.available)
     // Slugs arrive already URL-encoded
-    await mapConcurrent(entries, 8, async entry => {
+    await mapConcurrent(refs, 8, async entry => {
       const song = await this.request<SongDetail>(
         `/artists/${entry.artist_slug}/songs/${entry.slug}`,
       )
