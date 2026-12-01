@@ -1251,7 +1251,7 @@ input[type="search"] {
   color: var(--text-strong);
 }
 
-#metadataPath {
+.metadataPath {
   margin: 0 0 18px 0;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 12px;
@@ -1328,6 +1328,12 @@ input[type="search"] {
 #lyrics {
   font-family: "Times New Roman", serif;
   font-size: 14px;
+}
+
+/* Tags shown in place of missing lyrics use the dialog's type, not the
+   lyrics' serif. */
+#lyrics.inlineMetadata {
+  font-family: inherit;
 }
 
 /* Time-synced lyrics: each line is highlighted as playback reaches it. */

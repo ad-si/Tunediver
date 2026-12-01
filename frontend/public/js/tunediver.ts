@@ -1930,9 +1930,14 @@ function parseSyncedLyrics(raw: string): SyncedLyricLine[] | null {
 // time kept in `data-time`); `updateSyncedLyrics` in player.ts highlights the
 // active line as playback progresses. The artist/song slugs are stamped on
 // the container so highlighting only runs when the detail view matches the
-// track that's actually playing.
+// track that's actually playing. A track without lyrics gets an empty
+// `div#lyrics.inlineMetadata` instead, which `printObj.song` fills with the
+// file's tags.
 function lyricsNode(song: Song, artistSlug: string): any[] {
   const raw = song.lyrics || ""
+  if (!raw.trim()) {
+    return ["div#lyrics.inlineMetadata"]
+  }
   const synced = parseSyncedLyrics(raw)
   if (!synced) {
     return ["pre#lyrics", raw]
@@ -2014,7 +2019,7 @@ function showMetadataModal(song: Song, artistSlug: string): void {
 
   ajax<SongMetadata>(
     `/artists/${artistSlug}/songs/${song.slug}/metadata`,
-    (data) => renderMetadata(data),
+    (data) => renderMetadata(data, body),
     body
   )
 }
@@ -2030,11 +2035,12 @@ function showCoverModal(coverUrl: string, alt: string): void {
   $("coverModal").style.display = "flex"
 }
 
-function renderMetadata(data: SongMetadata): void {
-  const body = $("metadataBody")
+// Render a file's tags into `body`. Used by the metadata dialog and by the
+// song detail view, which shows them in place of lyrics a track doesn't have.
+function renderMetadata(data: SongMetadata, body: HTMLElement): void {
   body.innerHTML = ""
 
-  shaven([body, ["p#metadataPath", data.file_path || data.file_name || ""]])
+  shaven([body, ["p.metadataPath", data.file_path || data.file_name || ""]])
 
   if (!data.tags || data.tags.length === 0) {
     shaven([body,
@@ -2472,6 +2478,20 @@ const printObj = {
           ]
         ]
       )
+
+      // No lyrics: show the file's tags in their place. The callback writes
+      // into the element captured here, so a response that arrives after the
+      // user has moved on to another track lands in a detached node and is
+      // dropped rather than overwriting the new view.
+      const inlineMetadata =
+        $("c4").querySelector<HTMLElement>("#lyrics.inlineMetadata")
+      if (inlineMetadata) {
+        ajax<SongMetadata>(
+          `/artists/${artistSlug}/songs/${songData.slug}/metadata`,
+          (data) => renderMetadata(data, inlineMetadata),
+          inlineMetadata
+        )
+      }
 
       // Fall back to placeholder if no embedded cover art. The fallback is
       // flagged so the click handler below doesn't blow the placeholder up to
