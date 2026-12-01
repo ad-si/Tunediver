@@ -2019,7 +2019,7 @@ function showMetadataModal(song: Song, artistSlug: string): void {
 
   ajax<SongMetadata>(
     `/artists/${artistSlug}/songs/${song.slug}/metadata`,
-    (data) => renderMetadata(data, body),
+    (data) => renderMetadata(data, body, true),
     body
   )
 }
@@ -2037,10 +2037,19 @@ function showCoverModal(coverUrl: string, alt: string): void {
 
 // Render a file's tags into `body`. Used by the metadata dialog and by the
 // song detail view, which shows them in place of lyrics a track doesn't have.
-function renderMetadata(data: SongMetadata, body: HTMLElement): void {
+// Only the dialog leads with the file path; the detail view leaves it out.
+function renderMetadata(
+  data: SongMetadata,
+  body: HTMLElement,
+  showPath: boolean,
+): void {
   body.innerHTML = ""
 
-  shaven([body, ["p.metadataPath", data.file_path || data.file_name || ""]])
+  if (showPath) {
+    shaven([body,
+      ["p#metadataPath", data.file_path || data.file_name || ""],
+    ])
+  }
 
   if (!data.tags || data.tags.length === 0) {
     shaven([body,
@@ -2488,7 +2497,7 @@ const printObj = {
       if (inlineMetadata) {
         ajax<SongMetadata>(
           `/artists/${artistSlug}/songs/${songData.slug}/metadata`,
-          (data) => renderMetadata(data, inlineMetadata),
+          (data) => renderMetadata(data, inlineMetadata, false),
           inlineMetadata
         )
       }

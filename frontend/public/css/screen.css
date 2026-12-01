@@ -1251,7 +1251,7 @@ input[type="search"] {
   color: var(--text-strong);
 }
 
-.metadataPath {
+#metadataPath {
   margin: 0 0 18px 0;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: 12px;
