@@ -766,13 +766,21 @@ function playAdjacentSong(direction: 1 | -1): void {
     ajax<Playlist>(`/playlists/${playlistId}`, (playlist) => {
       // Skip over tracks whose file is missing. Bounded by the playlist length
       // so repeat-all can't spin forever on a playlist with nothing playable.
-      const length = playlist.tracks.length
-      let targetIdx = neighbourIndex(playlistIndex, direction, length)
-      for (let steps = 1; targetIdx !== null && steps < length; steps++) {
-        if (playlist.tracks[targetIdx]?.available) break
-        targetIdx = neighbourIndex(targetIdx, direction, length)
+      // Step through the playlist in its displayed order (its saved sort), not
+      // the stored one, so "next" is the row below the current one.
+      const order = sortedPlaylistEntries(
+        playlist.tracks, playlistSortOf(playlist)
+      ).map((e) => e.index)
+      const length = order.length
+      const startPos = order.indexOf(playlistIndex)
+      if (startPos === -1) return
+      let targetPos = neighbourIndex(startPos, direction, length)
+      for (let steps = 1; targetPos !== null && steps < length; steps++) {
+        if (playlist.tracks[order[targetPos]]?.available) break
+        targetPos = neighbourIndex(targetPos, direction, length)
       }
-      if (targetIdx === null) return
+      if (targetPos === null) return
+      const targetIdx = order[targetPos]
       const target = playlist.tracks[targetIdx]
       if (!target || !target.available) return
       playPlaylistTrack(playlist.id, targetIdx, target)
@@ -865,6 +873,42 @@ function neighbourIndex(
   if (next >= 0 && next < length) return next
   if (store.repeatMode === "all" && length > 0) return (next + length) % length
   return null
+}
+
+// A playlist's saved sort, falling back to the default for playlists whose
+// sort was never changed (or an unknown stored value).
+function playlistSortOf(playlist: Playlist): PlaylistSort {
+  const stored = playlist.sort_order
+  return stored === "index" || stored === "added-asc" || stored === "added-desc"
+    ? stored
+    : "added-desc"
+}
+
+interface PlaylistEntry {
+  track: PlaylistTrack
+  index: number
+}
+
+// Track entries paired with their original playlist index, ordered as the
+// playlist view displays them for `sort`. Shared by the view and by prev/next
+// so auto-advance follows the visible order.
+function sortedPlaylistEntries(
+  tracks: PlaylistTrack[], sort: PlaylistSort,
+): PlaylistEntry[] {
+  const entries = tracks.map((track, index) => ({ track, index }))
+  if (sort === "index") return entries
+  const dir = sort === "added-asc" ? 1 : -1
+  return entries.sort((a, b) => {
+    const av = a.track.added_at || ""
+    const bv = b.track.added_at || ""
+    // Tracks with no timestamp always sink to the bottom; equal times keep
+    // their stored order.
+    if (!av && !bv) return a.index - b.index
+    if (!av) return 1
+    if (!bv) return -1
+    if (av === bv) return a.index - b.index
+    return av < bv ? -dir : dir
+  })
 }
 
 // Stable identity for a track across contexts (artist tab, songs tab,
@@ -2804,11 +2848,7 @@ const printObj = {
       // default for playlists whose sort was never changed (or an unknown
       // stored value). Sorts are per-playlist, so this overrides whatever was
       // chosen in a previously open one.
-      const stored = playlist.sort_order
-      store.playlistSort =
-        stored === "index" || stored === "added-asc" || stored === "added-desc"
-          ? stored
-          : "added-desc"
+      store.playlistSort = playlistSortOf(playlist)
       $("c3").style.display = ""
       // Widen c3 so the tracks' "Artist — Title" rows aren't clipped by the
       // 300px cap. Skip it when opened from a search result: c2 is still
@@ -2821,25 +2861,9 @@ const printObj = {
       // "2016-08-19T20:09:09Z" → "2016-08-19"; empty when unknown.
       const formatAdded = (iso?: string): string => (iso ? iso.slice(0, 10) : "")
 
-      // Track entries paired with their original playlist index, reordered for
-      // display per `playlistSort`. The index is preserved so the row's
-      // data-playlist-index still maps back to `playlist.tracks`.
-      const sortedEntries = (): { track: PlaylistTrack; index: number }[] => {
-        const entries = playlist.tracks.map((track, index) => ({ track, index }))
-        if (store.playlistSort === "index") return entries
-        const dir = store.playlistSort === "added-asc" ? 1 : -1
-        return entries.sort((a, b) => {
-          const av = a.track.added_at || ""
-          const bv = b.track.added_at || ""
-          // Tracks with no timestamp always sink to the bottom; equal times
-          // keep their stored order.
-          if (!av && !bv) return a.index - b.index
-          if (!av) return 1
-          if (!bv) return -1
-          if (av === bv) return a.index - b.index
-          return av < bv ? -dir : dir
-        })
-      }
+      // The row's data-playlist-index still maps back to `playlist.tracks`.
+      const sortedEntries = (): PlaylistEntry[] =>
+        sortedPlaylistEntries(playlist.tracks, store.playlistSort)
 
       const renderTracks = (): void => {
         $("c3").innerHTML = ""
