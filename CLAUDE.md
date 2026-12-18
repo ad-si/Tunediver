@@ -3,13 +3,13 @@
 ## Build Commands
 
 - `make build` - Builds all packages (desktop is currently a stub)
-- `make start` - Runs the server against `./example_music`
+- `make start` - Runs the server against `./example_music` on port 7314 (7313 is taken by the installed LaunchAgent instance)
 - `cd server && make start-with-path MUSIC_PATH=/path/to/music` - Runs the server with a custom music path
 
 
 ## Test Commands
 
-- `make test` - Builds and tests each component; the server test target starts a temporary server on port 7313 and kills it afterwards
+- `make test` - Builds and tests each component; the server test target runs the unit tests, then starts a temporary server on port 7413 (with its own `server/tunediver-test.db`) for an HTTP smoke test and kills it afterwards
 
 
 ## Code Style Guidelines

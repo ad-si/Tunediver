@@ -15,11 +15,23 @@ It provides endpoints to access and manage your local music collection.
 
 ### Endpoints
 
-- List artists: `GET /api/artists`
-- Songs by artist: `GET /api/artists/<artist>/songs`
-- Single song: `GET /api/artists/<artist>/songs/<song>`
-- Artist info: `GET /api/artists/<artist>`
-- Stream audio file: `GET /<artist>/<song>` (Range requests supported)
+All under `/api`:
+
+- Artists: `GET /artists`, `GET /artists/<artist>`
+- Songs: `GET /songs`, `GET /artists/<artist>/songs`,
+  `GET /artists/<artist>/songs/<song>`
+- A song's cover, waveform peaks and every tag in its file:
+  `GET /artists/<artist>/songs/<song>/{cover,waveform,metadata}`
+- Genres: `GET /genres`, `GET /genres/<genre>/songs`
+- Stream a song: `GET /<artist>/<song>`
+  (single-range `Range` requests get 206 Partial Content)
+- Rescan the music directory: `POST /reload`,
+  then poll `GET /scan-status` until `scanning` is false
+- Playlists: `GET /playlists` (`?artist=&title=` marks the ones containing
+  that song), `POST /playlists`, `GET|PATCH|DELETE /playlists/<id>`,
+  `PATCH /playlists/<id>/sort`, `POST|PUT /playlists/<id>/tracks`,
+  `DELETE /playlists/<id>/tracks/<index>`,
+  `GET /playlists/export` (all playlists as one JSON document)
 
 
 ### Building and Running
@@ -47,7 +59,10 @@ cd server && make start-with-path MUSIC_PATH=/path/to/your/music
 You can also set `ROCKET_MUSIC_PATH` directly,
 or edit `music_path` in `server/Rocket.toml`.
 
-The API will be available at http://localhost:7313 by default.
+The top-level `make start` serves on http://localhost:7314,
+the others on http://localhost:7313 (`ROCKET_PORT` overrides both).
+Dev runs keep their database in `server/tunediver.db`,
+separate from an installed instance's.
 
 
 ### Auto-start at Login on macOS
@@ -55,14 +70,16 @@ The API will be available at http://localhost:7313 by default.
 A `launchd` LaunchAgent can start the server automatically whenever you
 log in. The repo ships a portable wrapper script and a plist template.
 
-**1. Build the release binary**
+**1. Install the release binary**
 
 ```sh
-cd server && cargo build --release
+make install
 ```
 
-This produces `server/target/release/tunediver-api`, which the wrapper
-execs directly (no Rust toolchain needed at login).
+This runs `cargo install`, which puts `tunediver-api` into
+`~/.cargo/bin`. The wrapper execs it from there,
+so cleaning `server/target` doesn't break the service.
+Set `TUNEDIVER_BIN` in the plist to use a binary elsewhere.
 
 **2. Prepare the LaunchAgent plist**
 
@@ -102,9 +119,8 @@ in an empty catalog.
 | Stop      | `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.tunediver.server.plist` |
 | Logs      | `tail -f ~/Library/Logs/tunediver.{out,err}.log` |
 
-After updating the server code, rebuild (`cargo build --release`) then
-`launchctl kickstart -k gui/$(id -u)/com.tunediver.server` to pick up
-the new binary.
+After updating the server code, `make restart` reinstalls the binary
+and restarts the service.
 
 The plist uses `RunAtLoad` only — no `KeepAlive`. If the server
 crashes it stays down until the next login or manual kickstart.
@@ -112,7 +128,8 @@ crashes it stays down until the next login or manual kickstart.
 
 ### Cloud Deployment from a Borg Backup
 
-`deploy/cloud/` sets up a Debian 12 or Ubuntu 24.04 server that streams
+`deploy/cloud/` sets up a Debian 12 server (Ubuntu 24.04 should work,
+but is untested) that streams
 your music straight out of a [borg] backup (e.g. on a Hetzner Storage Box),
 so no copy of the library has to live on the server:
 

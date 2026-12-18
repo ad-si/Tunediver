@@ -245,11 +245,11 @@ make start-with-path MUSIC_PATH=/path/to/your/music</code></pre>
       </details>
       <details>
         <summary>How much disk space do I need?</summary>
-        <p>Only what your collection already takes. Tunediver never duplicates or re-encodes — it streams the original files.</p>
+        <p>Your collection plus a cache. Tunediver never copies or re-encodes your music — it streams the original files — but it caches tags, cover art and waveforms in a database on fast local storage, which grows to a few GB for tens of thousands of songs.</p>
       </details>
       <details>
         <summary>Can I share it with my household?</summary>
-        <p>Yes. Anyone on the same local network can open the server address in a browser. Put a reverse proxy (Caddy, nginx, Tailscale) in front of it to reach beyond the LAN.</p>
+        <p>Yes. The server only listens on localhost by default; set <code>ROCKET_ADDRESS=0.0.0.0</code> and anyone on your network can open it in a browser. To reach it from anywhere, put a reverse proxy with authentication (Caddy, Traefik, Tailscale) in front of it — the repo includes deployments that do this on a cloud server.</p>
       </details>
       <details>
         <summary>Does it phone home?</summary>
@@ -257,7 +257,7 @@ make start-with-path MUSIC_PATH=/path/to/your/music</code></pre>
       </details>
       <details>
         <summary>How do I keep the server running?</summary>
-        <p>On macOS the included LaunchAgent template starts Tunediver at login and keeps it up. On Linux use systemd or the init system of your choice.</p>
+        <p>On macOS the included LaunchAgent template starts Tunediver at login. On Linux use systemd or Docker: the repo includes ready-made deployments for both, which can even stream your music straight out of a borg backup.</p>
       </details>
     </div>
   </section>
