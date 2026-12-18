@@ -1,0 +1,10 @@
+[Unit]
+Description=Tunediver: check the borg mount, follow new archives, rescan
+After=tunediver-borg.service tunediver.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/tunediver/tunediver.env
+ExecStart=/usr/local/lib/tunediver/tunediver-refresh
+# The first scan of a library reads every file over the network.
+TimeoutStartSec=infinity

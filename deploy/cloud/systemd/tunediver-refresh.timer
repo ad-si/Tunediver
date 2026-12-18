@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodically run tunediver-refresh.service
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target

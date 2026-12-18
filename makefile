@@ -48,3 +48,10 @@ install:
 .PHONY: restart
 restart: install
 	launchctl kickstart -k gui/$(shell id -u)/com.tunediver.server
+
+
+# Deploy to a cloud server that streams the music from a borg backup;
+# configure in deploy/cloud/config.env (see deploy/cloud/config.env.example).
+.PHONY: deploy-cloud
+deploy-cloud:
+	cd deploy/cloud && make deploy

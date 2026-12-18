@@ -1,0 +1,24 @@
+[Unit]
+Description=Tunediver: mount the music of the newest borg archive
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=tunediver
+Group=tunediver
+EnvironmentFile=/etc/tunediver/tunediver.env
+RuntimeDirectory=tunediver
+# Clear a mount left behind by a crashed borg ("Transport endpoint is not
+# connected"); lazy, so a process still holding a file can't block it.
+ExecStartPre=-/usr/bin/fusermount3 -uz ${MOUNTPOINT}
+ExecStart=/usr/local/lib/tunediver/tunediver-borg-mount
+ExecStartPost=/usr/local/lib/tunediver/tunediver-wait-for-mount
+ExecStopPost=-/usr/bin/fusermount3 -uz ${MOUNTPOINT}
+# Loading a large archive's metadata over the network takes a while.
+TimeoutStartSec=1h
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

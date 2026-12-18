@@ -1,0 +1,14 @@
+#!/bin/bash
+# ExecStartPost of tunediver-borg.service: keep the unit in "activating" until
+# the music directory shows up in the mount, so tunediver.service (ordered
+# after it) never starts against an empty mountpoint. Loading the archive's
+# metadata can take minutes; the unit's TimeoutStartSec bounds the wait.
+
+set -euo pipefail
+
+: "${BORG_MUSIC_PATH:?}" "${MOUNTPOINT:?}"
+
+until [ -d "$MOUNTPOINT/$BORG_MUSIC_PATH" ]; do
+  sleep 2
+done
+echo "Music directory is mounted: $MOUNTPOINT/$BORG_MUSIC_PATH"

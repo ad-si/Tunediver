@@ -1,0 +1,41 @@
+#!/bin/bash
+# Mount the music directory of the newest archive in $BORG_REPO at
+# $MOUNTPOINT and stay in the foreground (run by tunediver-borg.service).
+#
+# Every borg call passes --bypass-lock: `borg mount` otherwise holds a shared
+# repository lock for as long as it is mounted, and that lock makes every
+# `borg create` from the machine being backed up fail. The repository is only
+# ever read here, so skipping the lock can't damage it. The cost is that a
+# `borg compact` elsewhere may move chunks the mount still points at; the
+# refresh timer notices the failing reads and remounts.
+
+set -euo pipefail
+
+: "${BORG_REPO:?}" "${BORG_MUSIC_PATH:?}" "${MOUNTPOINT:?}"
+: "${RUNTIME_DIRECTORY:?must run under systemd with RuntimeDirectory=}"
+
+list_args=(--bypass-lock --last 1 --format '{archive}{NL}')
+if [ -n "${BORG_ARCHIVE_GLOB:-}" ]; then
+  list_args+=(--glob-archives "$BORG_ARCHIVE_GLOB")
+fi
+
+archive=$(borg list "${list_args[@]}" "$BORG_REPO")
+if [ -z "$archive" ]; then
+  echo "No archive found in $BORG_REPO" >&2
+  exit 1
+fi
+
+# Read by tunediver-refresh to detect newer archives.
+printf '%s\n' "$archive" > "$RUNTIME_DIRECTORY/archive"
+
+echo "Mounting $BORG_MUSIC_PATH of archive $archive at $MOUNTPOINT"
+# ignore_permissions: the archived modes and owners come from another machine
+# (often uid 501 and 0700 directories); this mount is private to the
+# tunediver user anyway, as it isn't mounted with allow_other.
+exec borg mount \
+  --bypass-lock \
+  --foreground \
+  -o ignore_permissions \
+  "$BORG_REPO::$archive" \
+  "$MOUNTPOINT" \
+  "$BORG_MUSIC_PATH"

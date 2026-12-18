@@ -110,6 +110,76 @@ The plist uses `RunAtLoad` only — no `KeepAlive`. If the server
 crashes it stays down until the next login or manual kickstart.
 
 
+### Cloud Deployment from a Borg Backup
+
+`deploy/cloud/` sets up a Debian 12 or Ubuntu 24.04 server that streams
+your music straight out of a [borg] backup (e.g. on a Hetzner Storage Box),
+so no copy of the library has to live on the server:
+
+- `borg mount` mounts the music directory of the newest archive, read-only.
+- Tunediver runs on it, behind [Caddy] with HTTPS and HTTP basic auth.
+- Every 15 minutes a timer remounts when a newer archive exists
+  or when reads from the mount fail, and rescans once per archive.
+  The rescan only re-reads files whose mtime or size changed.
+
+[borg]: https://www.borgbackup.org/
+[Caddy]: https://caddyserver.com/
+
+**1. Prepare**
+
+- Point a DNS record at the server and open ports 80 and 443.
+- Create a dedicated SSH key for the server and authorize it on the
+  repository host:
+  ```sh
+  ssh-keygen -t ed25519 -f ~/.ssh/tunediver-borg -N ''
+  ssh-copy-id -p 23 -s -i ~/.ssh/tunediver-borg.pub uXXXXXX@uXXXXXX.your-storagebox.de
+  ```
+- `cp deploy/cloud/config.env.example deploy/cloud/config.env`
+  and fill it in (the file is gitignored).
+
+**2. Deploy** (also for every later update):
+
+```sh
+make deploy-cloud
+```
+
+This syncs `server/`, `frontend/` and `deploy/` to the server, installs
+the packages, builds the release binary there, and (re)starts everything.
+
+**3. Optional: seed the database**
+
+Without a cache, the first scan reads every file's tags over the network.
+To skip that, upload your local database (playlists, cached tags, covers,
+waveforms) right after the first deploy:
+
+```sh
+cd deploy/cloud && make seed-db
+```
+
+The server serves the music at the same absolute path as in the archive
+(`/Volumes/Card/Songs` for an archived `Volumes/Card/Songs`),
+so the local DB's paths stay valid,
+and borg keeps mtimes and sizes, so unchanged files aren't read again.
+`seed-db` refuses to replace a server DB that has playlists unless `FORCE=1`.
+From then on, the playlists on the server and on your machine are separate.
+
+**Operations**: `cd deploy/cloud && make status` / `make logs`.
+
+**Notes**
+
+- `borg mount` normally holds a repository lock for as long as it is mounted,
+  which makes every `borg create` from your machine fail.
+  The server therefore reads with `--bypass-lock`.
+  Reading can't damage the repository,
+  but a `borg compact` may move chunks the mount still points at.
+  The timer then sees the failing reads and remounts.
+- The server's key gets the full access of the account it is authorized on,
+  so a compromised server could delete your backups.
+  Use a key only for this purpose so you can revoke it.
+  A read-only Storage Box sub-account might work, as every borg call uses
+  `--bypass-lock`, but that is untested.
+
+
 ## Project Structure
 
 - `frontend/` — TypeScript webapp (`public/js/`), plain CSS (`public/css/`), assets (`public/img/`)

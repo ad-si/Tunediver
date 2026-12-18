@@ -14,3 +14,6 @@ tunediver-cache.db-shm
 # (make test) targets, which each keep their own DB under server/.
 tunediver.db*
 tunediver-test.db*
+
+# Cloud deployment settings (contain a password)
+deploy/cloud/config.env

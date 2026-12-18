@@ -1,0 +1,25 @@
+[Unit]
+Description=Tunediver music server
+Requires=tunediver-borg.service
+After=tunediver-borg.service
+# Restarting the mount (newer archive) restarts the server too, and stops it
+# first so it holds no file on the old mount.
+PartOf=tunediver-borg.service
+
+[Service]
+Type=simple
+User=tunediver
+Group=tunediver
+EnvironmentFile=/etc/tunediver/tunediver.env
+WorkingDirectory=/var/lib/tunediver
+ExecStart=/usr/local/bin/tunediver-api
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/tunediver
+
+[Install]
+WantedBy=multi-user.target

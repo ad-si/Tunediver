@@ -1,0 +1,89 @@
+#!/bin/bash
+# Run periodically as root by tunediver-refresh.timer:
+#   1. Remount if the mount is down or its reads fail (an SSH connection that
+#      died, or chunks moved by a `borg compact` elsewhere).
+#   2. Remount when a newer archive exists. Restarting tunediver-borg.service
+#      also restarts tunediver.service (PartOf=), stopping it first so no
+#      file on the old mount is held open.
+#   3. Rescan once per archive, so new, changed and deleted songs show up.
+#      The scan re-reads only files whose mtime or size changed.
+
+set -euo pipefail
+
+: "${BORG_REPO:?}" "${BORG_MUSIC_PATH:?}" "${MOUNTPOINT:?}" "${ROCKET_PORT:?}"
+
+STATE_DIR=/var/lib/tunediver
+API="http://127.0.0.1:$ROCKET_PORT/api"
+
+# The FUSE mount is only accessible to the user that mounted it, not even to
+# root, so every look at it runs as that user.
+as_tunediver() {
+  runuser -u tunediver -- "$@"
+}
+
+remount() {
+  echo "Remounting: $1"
+  systemctl restart tunediver-borg.service
+}
+
+mounted_archive() {
+  cat /run/tunediver/archive 2>/dev/null || true
+}
+
+# Read the start of a random song. Picking a different file each time keeps
+# borg's chunk cache from answering instead of the repository.
+mount_is_healthy() {
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  as_tunediver timeout 300 bash -c '
+    file=$(find "$1" -type f \( -iname "*.mp3" -o -iname "*.m4a" \
+      -o -iname "*.flac" -o -iname "*.ogg" -o -iname "*.opus" \) \
+      | shuf -n 1)
+    [ -n "$file" ] && head -c 262144 "$file" > /dev/null
+  ' _ "$MOUNTPOINT/$BORG_MUSIC_PATH"
+}
+
+if ! systemctl is-active --quiet tunediver-borg.service; then
+  remount "tunediver-borg.service is not running"
+elif ! mount_is_healthy; then
+  remount "reading from the mount failed"
+fi
+
+list_args=(--bypass-lock --last 1 --format '{archive}{NL}')
+if [ -n "${BORG_ARCHIVE_GLOB:-}" ]; then
+  list_args+=(--glob-archives "$BORG_ARCHIVE_GLOB")
+fi
+if latest=$(as_tunediver borg list "${list_args[@]}" "$BORG_REPO"); then
+  if [ -n "$latest" ] && [ "$latest" != "$(mounted_archive)" ]; then
+    remount "newer archive $latest"
+  fi
+else
+  echo "Could not list archives; keeping the current mount" >&2
+fi
+
+systemctl start tunediver.service
+
+archive=$(mounted_archive)
+scanned=$(cat "$STATE_DIR/scanned-archive" 2>/dev/null || true)
+if [ -z "$archive" ] || [ "$archive" = "$scanned" ]; then
+  exit 0
+fi
+
+for _ in $(seq 60); do
+  curl -sf "$API/scan-status" > /dev/null && break
+  sleep 5
+done
+
+echo "Rescanning the library from archive $archive"
+curl -sf -X POST "$API/reload" > /dev/null
+# Wait for the scan (or one that was already running) to finish before
+# recording it: a scan cut short by a restart must be repeated.
+while :; do
+  if ! status=$(curl -sf "$API/scan-status"); then
+    echo "Tunediver went away during the scan; retrying next run" >&2
+    exit 1
+  fi
+  grep -q '"scanning":false' <<< "$status" && break
+  sleep 10
+done
+printf '%s\n' "$archive" > "$STATE_DIR/scanned-archive"
+echo "Library is up to date with archive $archive"

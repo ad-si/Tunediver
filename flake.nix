@@ -26,6 +26,7 @@
             rust-analyzer
             rustc
             rustfmt
+            shellcheck
           ];
         };
         formatter = pkgs.nixfmt-tree; # Format this file with `nix fmt`
