@@ -1,0 +1,46 @@
+# Copied by deploy.sh to the server, next to `.env` (settings, prefixed
+# TUNEDIVER_ because variables of the deploying shell override `.env`), `secrets/`
+# (SSH key and known_hosts for the repository), `data/` (database, borg's
+# state) and `src/` (the sources the image is built from).
+services:
+  tunediver:
+    build:
+      context: ./src
+      dockerfile: deploy/docker/Dockerfile
+    image: tunediver
+    restart: unless-stopped
+    # Lets a running scan bookkeeping step and the unmount finish.
+    stop_grace_period: 30s
+    environment:
+      BORG_REPO: ${TUNEDIVER_BORG_REPO}
+      BORG_MUSIC_PATH: ${TUNEDIVER_BORG_MUSIC_PATH}
+      BORG_PASSPHRASE: ${TUNEDIVER_BORG_PASSPHRASE:-}
+      BORG_ARCHIVE_GLOB: ${TUNEDIVER_BORG_ARCHIVE_GLOB:-}
+      BORG_REMOTE_PATH: ${TUNEDIVER_BORG_REMOTE_PATH:-}
+    # `borg mount` needs FUSE: the device, the capability to mount, and no
+    # AppArmor profile (Docker's default one forbids mounting).
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    volumes:
+      - ./data:/data
+      - ./secrets:/run/secrets:ro
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${TUNEDIVER_TRAEFIK_NETWORK}
+      traefik.http.routers.tunediver.rule: Host(`${TUNEDIVER_DOMAIN}`)
+      traefik.http.routers.tunediver.entrypoints: ${TUNEDIVER_TRAEFIK_ENTRYPOINT}
+      traefik.http.routers.tunediver.tls.certresolver: ${TUNEDIVER_TRAEFIK_CERTRESOLVER}
+      traefik.http.routers.tunediver.middlewares: tunediver-auth
+      traefik.http.middlewares.tunediver-auth.basicauth.users: ${TUNEDIVER_AUTH_USERS}
+      traefik.http.services.tunediver.loadbalancer.server.port: "7313"
+
+networks:
+  proxy:
+    external: true
+    name: ${TUNEDIVER_TRAEFIK_NETWORK}

@@ -17,3 +17,4 @@ tunediver-test.db*
 
 # Cloud deployment settings (contain a password)
 deploy/cloud/config.env
+deploy/docker/config.env

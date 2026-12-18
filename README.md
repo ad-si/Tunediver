@@ -180,12 +180,48 @@ From then on, the playlists on the server and on your machine are separate.
   `--bypass-lock`, but that is untested.
 
 
+### Docker Deployment behind Traefik
+
+For a server that already runs [Traefik] in Docker (so ports 80 and 443
+are taken) or where you have no sudo, `deploy/docker/` does the same as
+above as a single container:
+it mounts the newest archive, runs Tunediver on it,
+and Traefik routes a hostname to it with HTTPS and basic auth.
+Every 15 minutes the container checks the mount and the repository.
+It exits when the mount stops answering or a newer archive exists,
+and Docker's restart policy brings it back on a fresh mount.
+
+[Traefik]: https://traefik.io/
+
+1. Prepare the SSH key as above, and DNS for the hostname.
+2. `cp deploy/docker/config.env.example deploy/docker/config.env`
+   and fill it in, including Traefik's network, entrypoint and
+   certificate resolver.
+3. `cd deploy/docker && make deploy`
+   (needs [uv] locally, to hash the password).
+   The compose project lives in `~/Docker/tunediver` on the server.
+   The image is built there, so the server needs a few GB of free disk
+   and about 2 GB of free memory during the build.
+4. Optional: `make seed-db`, as above.
+
+`make status` and `make logs` show what it does.
+The container needs `/dev/fuse`, `SYS_ADMIN` and no AppArmor profile
+for `borg mount`.
+
+[uv]: https://docs.astral.sh/uv/
+
+
 ## Project Structure
 
 - `frontend/` — TypeScript webapp (`public/js/`), plain CSS (`public/css/`), assets (`public/img/`)
 - `server/` — Rust/Rocket backend (`src/main.rs`, config in `Rocket.toml`)
 - `desktop/` — Tauri 2 scaffold (not yet integrated)
 - `design/` — design assets
+- `deploy/` — cloud deployments that stream from a borg backup
+  (`cloud/`: systemd + Caddy, `docker/`: a container behind Traefik)
+- `scripts/lyrics/` — CLI that fills in missing lyrics of a playlist
+  or an artist
+- `website/` — the project website
 
 
 ## Front-end Development
