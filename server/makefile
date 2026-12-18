@@ -82,6 +82,16 @@ test: build
 	echo "# Get a song's waveform (headers only: the body is 400 peak values)"; \
 	http --headers GET \
 		"http://127.0.0.1:$(TEST_PORT)/api/artists/Fred/songs/Binary%20Dreams/waveform"; \
+	echo "# Stream a song: whole file, a byte range, an unsatisfiable range"; \
+	SONG="http://127.0.0.1:$(TEST_PORT)/api/Fred/Binary%20Dreams"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' "$$SONG")" = 200; \
+	test "$$(curl -s -o /dev/null -w '%{http_code} %{size_download}' \
+		-H 'Range: bytes=10-109' "$$SONG")" = "206 100"; \
+	curl -s -D - -o /dev/null -H 'Range: bytes=10-109' "$$SONG" \
+		| grep -qi '^content-range: bytes 10-109/'; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' \
+		-H 'Range: bytes=999999999-' "$$SONG")" = 416; \
+	echo "200, 206 and 416 as expected"; \
 	echo "# Get every tag stored in a song's file"; \
 	http GET \
 		"http://127.0.0.1:$(TEST_PORT)/api/artists/Fred/songs/Binary%20Dreams/metadata"; \

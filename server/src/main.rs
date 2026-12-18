@@ -2927,35 +2927,227 @@ fn static_files(
 
 // Serve the audio file for a given artist+song slug by resolving to the
 // actual file path via the catalog. The URL shape is intentionally opaque
-// — it carries slugs, not filesystem paths.
+// — it carries slugs, not filesystem paths. Honors a single-range `Range`
+// header with 206 Partial Content: browsers request ranges to seek, and
+// without them every seek re-downloads the whole file (Safari won't seek at
+// all), which hurts most when the music comes over a network.
 #[get("/<artist>/<song>", rank = 5)]
 async fn get_music_file(
   artist: &str,
   song: &str,
+  range: RangeRequest,
   config: &State<AppConfig>,
-) -> Option<FileWithRanges> {
+) -> Option<AudioFileResponse> {
+  use rocket::tokio::io::AsyncSeekExt;
+
   let decoded_artist = urlencoding::decode(artist).ok()?.into_owned();
   let track_path = {
     let catalog = config.catalog.read().unwrap();
     let track = catalog.find_track(&decoded_artist, song)?;
     track.path.clone()
   };
-  let named_file = rocket::fs::NamedFile::open(&track_path).await.ok()?;
-  Some(FileWithRanges(named_file))
+  let mut file = rocket::tokio::fs::File::open(&track_path).await.ok()?;
+  let len = file.metadata().await.ok()?.len();
+  let range = range.resolve(len);
+  if let ByteRange::Partial { start, .. } = range {
+    file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
+  }
+  let content_type = track_path
+    .extension()
+    .and_then(|ext| ContentType::from_extension(&ext.to_string_lossy()));
+  Some(AudioFileResponse {
+    file,
+    len,
+    range,
+    content_type,
+  })
 }
 
-// Custom responder that wraps NamedFile and adds Accept-Ranges header
-struct FileWithRanges(rocket::fs::NamedFile);
+// What a request's `Range` header asks of a file, resolved against its length.
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+  // No (usable) range: send the whole file with 200.
+  Full,
+  // Send the inclusive byte span `start..=end` with 206.
+  Partial { start: u64, end: u64 },
+  // The range starts past the end of the file: answer 416.
+  Unsatisfiable,
+}
+
+// Parse a `Range` header value for a file of `len` bytes (RFC 9110 §14.1.2).
+// Only a single `bytes` range is honored. Anything else — other units,
+// multiple ranges (which would need a multipart body), malformed values — is
+// ignored by serving the full file, which the RFC permits.
+fn parse_byte_range(header: Option<&str>, len: u64) -> ByteRange {
+  let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
+    return ByteRange::Full;
+  };
+  let Some((first, last)) = spec.trim().split_once('-') else {
+    return ByteRange::Full;
+  };
+  if spec.contains(',') {
+    return ByteRange::Full;
+  }
+  let (first, last) = (first.trim(), last.trim());
+  let parse = |s: &str| {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+      s.parse::<u64>().ok()
+    } else {
+      None
+    }
+  };
+
+  if first.is_empty() {
+    // Suffix range "-n": the last n bytes.
+    return match parse(last) {
+      Some(0) => ByteRange::Unsatisfiable,
+      Some(_) if len == 0 => ByteRange::Unsatisfiable,
+      Some(n) => ByteRange::Partial {
+        start: len - n.min(len),
+        end: len - 1,
+      },
+      None => ByteRange::Full,
+    };
+  }
+
+  let Some(start) = parse(first) else {
+    return ByteRange::Full;
+  };
+  let end = if last.is_empty() {
+    None
+  } else {
+    match parse(last) {
+      Some(end) if end >= start => Some(end),
+      _ => return ByteRange::Full,
+    }
+  };
+  if start >= len {
+    return ByteRange::Unsatisfiable;
+  }
+  ByteRange::Partial {
+    start,
+    end: end.map_or(len - 1, |end| end.min(len - 1)),
+  }
+}
+
+// The `Range` and `If-Range` headers of a request.
+struct RangeRequest {
+  range: Option<String>,
+  has_if_range: bool,
+}
+
+impl RangeRequest {
+  fn resolve(&self, len: u64) -> ByteRange {
+    // `If-Range` makes the range conditional on a validator (ETag or
+    // Last-Modified). These responses carry none, so no validator can match:
+    // per the RFC, the client then gets the whole file.
+    if self.has_if_range {
+      return ByteRange::Full;
+    }
+    parse_byte_range(self.range.as_deref(), len)
+  }
+}
 
 #[rocket::async_trait]
-impl<'r> rocket::response::Responder<'r, 'static> for FileWithRanges {
+impl<'r> rocket::request::FromRequest<'r> for RangeRequest {
+  type Error = std::convert::Infallible;
+
+  async fn from_request(
+    req: &'r rocket::Request<'_>,
+  ) -> rocket::request::Outcome<Self, Self::Error> {
+    let headers = req.headers();
+    rocket::request::Outcome::Success(RangeRequest {
+      range: headers.get_one("Range").map(str::to_string),
+      has_if_range: headers.contains("If-Range"),
+    })
+  }
+}
+
+// An audio file opened (and, for a partial response, already positioned at the
+// range's start) by `get_music_file`.
+struct AudioFileResponse {
+  file: rocket::tokio::fs::File,
+  len: u64,
+  range: ByteRange,
+  content_type: Option<ContentType>,
+}
+
+// A span of a file: the next `n` bytes from its current position. Rocket
+// wants a sized body to be seekable, but only seeks to measure it when no size
+// is given, so seeking just passes through to the file. The sized body (rather
+// than a streamed `take()`) makes Rocket set Content-Length itself, which also
+// keeps HEAD requests working.
+struct FileSpan(rocket::tokio::io::Take<rocket::tokio::fs::File>);
+
+impl rocket::tokio::io::AsyncRead for FileSpan {
+  fn poll_read(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+    buf: &mut rocket::tokio::io::ReadBuf<'_>,
+  ) -> std::task::Poll<std::io::Result<()>> {
+    std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+  }
+}
+
+impl rocket::tokio::io::AsyncSeek for FileSpan {
+  fn start_seek(
+    mut self: std::pin::Pin<&mut Self>,
+    position: std::io::SeekFrom,
+  ) -> std::io::Result<()> {
+    std::pin::Pin::new(self.0.get_mut()).start_seek(position)
+  }
+
+  fn poll_complete(
+    mut self: std::pin::Pin<&mut Self>,
+    cx: &mut std::task::Context<'_>,
+  ) -> std::task::Poll<std::io::Result<u64>> {
+    std::pin::Pin::new(self.0.get_mut()).poll_complete(cx)
+  }
+}
+
+// Chunk size for streaming audio. Rocket's default of 4 KiB means a syscall
+// and a channel send per 4 KiB, which adds up for files of tens of megabytes.
+const AUDIO_CHUNK_SIZE: usize = 64 * 1024;
+
+impl<'r> rocket::response::Responder<'r, 'static> for AudioFileResponse {
   fn respond_to(
     self,
-    req: &'r rocket::Request<'_>,
+    _req: &'r rocket::Request<'_>,
   ) -> rocket::response::Result<'static> {
-    let mut response = self.0.respond_to(req)?;
-    response.set_header(rocket::http::Header::new("Accept-Ranges", "bytes"));
-    Ok(response)
+    use rocket::tokio::io::AsyncReadExt;
+
+    let mut response = rocket::Response::build();
+    response.raw_header("Accept-Ranges", "bytes");
+    if let Some(content_type) = self.content_type {
+      response.header(content_type);
+    }
+    match self.range {
+      ByteRange::Full => {
+        response
+          .sized_body(usize::try_from(self.len).ok(), self.file)
+          .max_chunk_size(AUDIO_CHUNK_SIZE);
+      }
+      ByteRange::Partial { start, end } => {
+        let count = end - start + 1;
+        response
+          .status(Status::PartialContent)
+          .raw_header(
+            "Content-Range",
+            format!("bytes {start}-{end}/{}", self.len),
+          )
+          .sized_body(
+            usize::try_from(count).ok(),
+            FileSpan(self.file.take(count)),
+          )
+          .max_chunk_size(AUDIO_CHUNK_SIZE);
+      }
+      ByteRange::Unsatisfiable => {
+        response
+          .status(Status::RangeNotSatisfiable)
+          .raw_header("Content-Range", format!("bytes */{}", self.len));
+      }
+    }
+    response.ok()
   }
 }
 
@@ -3114,6 +3306,59 @@ fn rocket() -> _ {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn byte_ranges_resolve_against_the_file_length() {
+    use ByteRange::*;
+    let range = |header: &str| parse_byte_range(Some(header), 1000);
+
+    assert_eq!(parse_byte_range(None, 1000), Full);
+    assert_eq!(range("bytes=0-99"), Partial { start: 0, end: 99 });
+    assert_eq!(
+      range("bytes=500-"),
+      Partial {
+        start: 500,
+        end: 999
+      }
+    );
+    // What browsers send to start or seek: open-ended.
+    assert_eq!(range("bytes=0-"), Partial { start: 0, end: 999 });
+    // An end past the file is clamped to its last byte.
+    assert_eq!(
+      range("bytes=900-5000"),
+      Partial {
+        start: 900,
+        end: 999
+      }
+    );
+    // Suffix ranges: the last n bytes, all of them if n exceeds the length.
+    assert_eq!(
+      range("bytes=-100"),
+      Partial {
+        start: 900,
+        end: 999
+      }
+    );
+    assert_eq!(range("bytes=-5000"), Partial { start: 0, end: 999 });
+
+    assert_eq!(range("bytes=1000-"), Unsatisfiable);
+    assert_eq!(range("bytes=-0"), Unsatisfiable);
+    assert_eq!(parse_byte_range(Some("bytes=-10"), 0), Unsatisfiable);
+
+    // Ignored (whole file): other units, several ranges, malformed values.
+    assert_eq!(range("items=0-1"), Full);
+    assert_eq!(range("bytes=0-1,5-6"), Full);
+    assert_eq!(range("bytes=99-0"), Full);
+    assert_eq!(range("bytes=a-b"), Full);
+    assert_eq!(range("bytes=+1-2"), Full);
+    assert_eq!(range("bytes=-"), Full);
+
+    let if_range = RangeRequest {
+      range: Some("bytes=0-99".to_string()),
+      has_if_range: true,
+    };
+    assert_eq!(if_range.resolve(1000), Full);
+  }
 
   #[test]
   fn asset_lookup_rejects_paths_that_escape_the_bundle() {
