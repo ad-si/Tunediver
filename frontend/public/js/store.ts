@@ -17,6 +17,8 @@ type RepeatMode = "off" | "all" | "one"
 // Which source channels reach the speakers. "left"/"right" play that channel
 // on both sides; "mono" sums the two.
 type ChannelMode = "stereo" | "left" | "right" | "mono"
+// Which part of the catalog the lists show (see account.ts).
+type LibraryScope = "library" | "all"
 type Tab = "artists" | "songs" | "playlists" | "genres"
 
 // How an open playlist's tracks are ordered for display. "index" keeps the
@@ -74,6 +76,7 @@ interface AppState {
   // The playlist currently rendered in c3, so its row handlers can reference it.
   currentPlaylistId: string | null
   playlistSort: PlaylistSort
+  libraryScope: LibraryScope
 
   // --- Global search session ----------------------------------------------
 
@@ -137,6 +140,7 @@ const _store = createStore<AppState>({
   currentTab: "artists",
   currentPlaylistId: null,
   playlistSort: "added-desc",
+  libraryScope: "library",
   searchCatalog: null,
   searchCatalogLoading: false,
   lastSearchQuery: "",

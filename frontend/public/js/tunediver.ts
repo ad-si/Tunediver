@@ -321,19 +321,19 @@ function fetchSearchCatalog(): void {
     if (currentSearchQuery()) renderSearchResults()
   }
 
-  ajax<Artist[]>("/artists", (data) => { artists = data; done() })
-  ajax<Song[]>("/songs", (data) => { songs = data; done() })
+  ajax<Artist[]>(scoped("/artists"), (data) => { artists = data; done() })
+  ajax<Song[]>(scoped("/songs"), (data) => { songs = data; done() })
   ajax<PlaylistSummary[]>("/playlists", (data) => { playlists = data; done() })
 }
 
 function playFirstArtistSong(artistSlug: string): void {
-  ajax<Song[]>(`/artists/${artistSlug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/artists/${artistSlug}/songs`), (songs) => {
     if (songs.length) playSong(songs[0], artistSlug, false)
   })
 }
 
 function playFirstGenreSong(genreSlug: string): void {
-  ajax<Song[]>(`/genres/${genreSlug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/genres/${genreSlug}/songs`), (songs) => {
     if (songs.length) playGenreSong(genreSlug, songs[0])
   })
 }
@@ -431,6 +431,7 @@ function renderSearchResults(): void {
         },
           ["button#.play"],
           [link],
+          ...libraryButtons(item, artistSlug).map((button) => [button]),
         ]
       ).rootElement)
     })
@@ -806,7 +807,7 @@ function playAdjacentSong(direction: 1 | -1): void {
   // Genre context likewise overrides store.currentTab: prev/next step through
   // the (alphabetical) song list of the genre playback started from.
   if (genreSlug !== undefined) {
-    ajax<Song[]>(`/genres/${genreSlug}/songs`, (songs) => {
+    ajax<Song[]>(scoped(`/genres/${genreSlug}/songs`), (songs) => {
       const idx = songs.findIndex((s) =>
         s.slug === songSlug && (s.artist_slug || "") === artistSlug
       )
@@ -824,7 +825,7 @@ function playAdjacentSong(direction: 1 | -1): void {
   }
 
   if (store.currentTab === "songs") {
-    ajax<Song[]>("/songs", (songs) => {
+    ajax<Song[]>(scoped("/songs"), (songs) => {
       const idx = songs.findIndex((s) =>
         s.slug === songSlug && (s.artist_slug || "") === artistSlug
       )
@@ -853,7 +854,7 @@ function playAdjacentSong(direction: 1 | -1): void {
     return
   }
 
-  ajax<Song[]>(`/artists/${artistSlug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/artists/${artistSlug}/songs`), (songs) => {
     const idx = songs.findIndex((s) => s.slug === songSlug)
     if (idx === -1) return
     const targetIdx = neighbourIndex(idx, direction, songs.length)
@@ -1034,7 +1035,7 @@ function playRecordedSong(ref: PlayingRef): void {
   }
 
   if (genreSlug !== undefined) {
-    ajax<Song[]>(`/genres/${genreSlug}/songs`, (songs) => {
+    ajax<Song[]>(scoped(`/genres/${genreSlug}/songs`), (songs) => {
       const target = songs.find((s) =>
         s.slug === songSlug && (s.artist_slug || "") === artistSlug
       )
@@ -1051,7 +1052,7 @@ function playRecordedSong(ref: PlayingRef): void {
   // No stored context: the track came from the Artists or Songs tab, so it can
   // be re-fetched from its artist either way. Only the Songs tab gets the row
   // highlight, detail view and URL update, matching playAdjacentSong.
-  ajax<Song[]>(`/artists/${artistSlug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/artists/${artistSlug}/songs`), (songs) => {
     const target = songs.find((s) => s.slug === songSlug)
     if (!target) return
     withHistoryNav(() => playSong(target, artistSlug, false))
@@ -1133,7 +1134,7 @@ function playRandomInContext(): void {
   // Genre context: shuffle picks a random not-recently-played track from the
   // genre's song list.
   if (genreSlug !== undefined) {
-    ajax<Song[]>(`/genres/${genreSlug}/songs`, (songs) => {
+    ajax<Song[]>(scoped(`/genres/${genreSlug}/songs`), (songs) => {
       if (!songs.length) return
       const keys = songs.map((s) => songKey(s.artist_slug || "", s.slug))
       const target = songs[
@@ -1149,7 +1150,7 @@ function playRandomInContext(): void {
   }
 
   if (store.currentTab === "songs") {
-    ajax<Song[]>("/songs", (songs) => {
+    ajax<Song[]>(scoped("/songs"), (songs) => {
       if (!songs.length) return
       const keys = songs.map((s) => songKey(s.artist_slug || "", s.slug))
       const target = songs[
@@ -1173,7 +1174,7 @@ function playRandomInContext(): void {
     return
   }
 
-  ajax<Song[]>(`/artists/${artistSlug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/artists/${artistSlug}/songs`), (songs) => {
     if (!songs.length) return
     const keys = songs.map((s) => songKey(artistSlug, s.slug))
     const target = songs[
@@ -1187,7 +1188,7 @@ function playRandomInContext(): void {
 // it in the player without starting playback. Retries with a different
 // artist if the picked one has no listable songs.
 function loadRandomSong(): void {
-  ajax<Artist[]>("/artists", (artists) => {
+  ajax<Artist[]>(scoped("/artists"), (artists) => {
     tryRandomArtist(artists.slice())
   })
 }
@@ -1196,7 +1197,7 @@ function tryRandomArtist(remaining: Artist[]): void {
   if (!remaining.length) return
   const idx = Math.floor(Math.random() * remaining.length)
   const artist = remaining[idx]
-  ajax<Song[]>(`/artists/${artist.slug}/songs`, (songs) => {
+  ajax<Song[]>(scoped(`/artists/${artist.slug}/songs`), (songs) => {
     if (songs.length) {
       const song = songs[Math.floor(Math.random() * songs.length)]
       playSong(song, artist.slug, false, false)
@@ -1825,6 +1826,12 @@ function ajaxRequest<T>(
       return
     }
 
+    // The session expired or was ended from elsewhere.
+    if (x.status === 401) {
+      showLogin()
+      return
+    }
+
     if (onError) {
       onError(x.status)
       return
@@ -2203,7 +2210,7 @@ const printObj = {
     $("c3").classList.remove("hasAddedDates")
     $("c4").innerHTML = ""
 
-    ajax<Artist[]>("/artists", (artists) => {
+    ajax<Artist[]>(scoped("/artists"), (artists) => {
       $("c2").innerHTML = ""
 
       artists
@@ -2252,13 +2259,14 @@ const printObj = {
         // parent, which a detached element doesn't have yet.
         if (artist.slug === selectedSlug) highlight(container)
       })
+      if (!artists.length) showEmptyLibraryHint($("c2"))
 
       updatePlayingMarkers()
     }, $("c2"))
   },
 
   artist(slug: string): void {
-    ajax<Artist>(`/artists/${slug}`, (artist) => {
+    ajax<Artist>(scoped(`/artists/${slug}`), (artist) => {
       $("c4").innerHTML = ""
 
       const genres = artist.genres || []
@@ -2270,6 +2278,11 @@ const printObj = {
               ["h2#heading", artist.name],
               ...(artist.country ? [["p#country", artist.country]] : []),
               ["p#artistStats", artistStatsLabel(artist)],
+              ...libraryBulkNodes(
+                `/artists/${slug}`,
+                artist.library_count || 0,
+                artist.catalog_count || 0,
+              ).map((node) => [node]),
               // Every genre this artist's songs are tagged with, as a badge
               // carrying how many of them use it. Clicking one opens that
               // genre's song list.
@@ -2330,7 +2343,7 @@ const printObj = {
   // same reason the list views take one: a song opened by URL or back/forward
   // can't highlight a row this call hasn't built yet.
   songs(artistSlug: string, selectedSlug?: string): void {
-    ajax<Song[]>(`/artists/${artistSlug}/songs`, (songs) => {
+    ajax<Song[]>(scoped(`/artists/${artistSlug}/songs`), (songs) => {
       // Clear the container first
       $("c3").innerHTML = ""
       // Restore c3 in case the "Songs" tab had hidden it, and drop the
@@ -2374,7 +2387,8 @@ const printObj = {
           },
             [play],
             [link],
-            [released]
+            [released],
+            ...libraryButtons(song, artistSlug).map((button) => [button]),
           ]
         ).rootElement
         $("c3").appendChild(row)
@@ -2383,6 +2397,7 @@ const printObj = {
         // parent, which a detached element doesn't have yet.
         if (song.slug === selectedSlug) highlight(row)
       })
+      if (!songs.length) showEmptyLibraryHint($("c3"))
 
       updatePlayingMarkers()
 
@@ -2507,6 +2522,12 @@ const printObj = {
                 ["button#addSong.songAction",
                   { "title": "Add this song to a playlist" },
                   ["span.songActionLabel", "Add"]],
+                ...(hasLibrary()
+                  ? [["button#librarySong.songAction"
+                      + (songData.in_library ? ".inLibrary" : ""),
+                      { "title": "Whether this song is among yours" },
+                      ["span.songActionLabel", librarySongLabel(songData)]]]
+                  : []),
                 ["button#copySong.songAction",
                   {
                     "title": "Copy “Artist - Title” to the clipboard",
@@ -2614,6 +2635,13 @@ const printObj = {
           }
         }
 
+        if (target.id === "librarySong") {
+          const entry = detailSongEntry()
+          if (entry) {
+            changeSongInLibrary(entry.song, entry.artist)
+          }
+        }
+
         // The same thing the header's copy button puts on the clipboard, for
         // the song being looked at rather than the one playing.
         if (target.id === "copySong") {
@@ -2674,7 +2702,7 @@ const printObj = {
     $("c2").style.display = "inline-block"
     $("c3").style.display = "none"
 
-    ajax<Song[]>("/songs", (songs) => {
+    ajax<Song[]>(scoped("/songs"), (songs) => {
       songs.forEach((song, index) => {
         const artistSlug = song.artist_slug || ""
         const songId = `allsong-${index}-${song.id || 0}`
@@ -2699,10 +2727,13 @@ const printObj = {
             },
               [play],
               [link],
+              ...libraryButtons(song, artistSlug).map((button) => [button]),
             ],
           ]
         )
       })
+
+      if (!songs.length) showEmptyLibraryHint($("c2"))
 
       updatePlayingMarkers()
 
@@ -3059,7 +3090,7 @@ const printObj = {
     $("c3").classList.remove("hasAddedDates")
     $("c4").innerHTML = ""
 
-    ajax<Genre[]>("/genres", (genres) => {
+    ajax<Genre[]>(scoped("/genres"), (genres) => {
       $("c2").innerHTML = ""
 
       genres
@@ -3100,6 +3131,7 @@ const printObj = {
           // parent, which a detached element doesn't have yet.
           if (genre.slug === selectedSlug) highlight(container)
         })
+      if (!genres.length) showEmptyLibraryHint($("c2"))
 
       updatePlayingMarkers()
     }, $("c2"))
@@ -3108,7 +3140,7 @@ const printObj = {
   // Songs of a single genre in c3 (labelled "Artist — Title" since a genre
   // spans many artists), with the genre's name and track count in c4.
   genreSongs(genreSlug: string): void {
-    ajax<Song[]>(`/genres/${genreSlug}/songs`, (songs) => {
+    ajax<Song[]>(scoped(`/genres/${genreSlug}/songs`), (songs) => {
       $("c3").innerHTML = ""
       $("c3").style.display = ""
       // Widen c3 past the 300px cap for the long "Artist — Title" rows,
@@ -3140,10 +3172,12 @@ const printObj = {
             },
               [play],
               [link],
+              ...libraryButtons(song, artistSlug).map((button) => [button]),
             ]
           ]
         )
       })
+      if (!songs.length) showEmptyLibraryHint($("c3"))
 
       updatePlayingMarkers()
 
@@ -3206,6 +3240,11 @@ const printObj = {
               ["p#genreCount",
                 songs.length === 1 ? "1 track" : songs.length + " tracks"
               ],
+              ...libraryBulkNodes(
+                `/genres/${genreSlug}`,
+                songs.filter((song) => song.in_library).length,
+                songs.length,
+              ).map((node) => [node]),
             ],
           ]
         ]
@@ -3253,7 +3292,8 @@ function viewController(): Record<string, Function> {
               ["button#artists", "Artists"],
               ["button#songs", "Songs"],
               ["button#playlists", "Playlists"],
-              ["button#genres", "Genres"]
+              ["button#genres", "Genres"],
+              ...scopeSwitchNodes()
             ],
             ["div#c2"],
             ["div#c3"],
@@ -3288,7 +3328,8 @@ function viewController(): Record<string, Function> {
                     ["button#exportPlaylists",
                       { "title": "Export playlists to a JSON file" },
                       "Export playlists"]
-                  ]
+                  ],
+                  ...accountSettingsNodes()
                 ]
               ]
             ],
@@ -3317,6 +3358,9 @@ function viewController(): Record<string, Function> {
           ]
         ]
       )
+
+      wireAccountSettings()
+      wireScopeSwitch()
 
       const wrapperEl = $("wrapper")
       wrapperEl.addEventListener("click", () => {
@@ -3736,24 +3780,26 @@ const path = location.pathname.slice(baseURL.length + 1, location.pathname.lengt
 // This ensures page reloads will have state available
 history.replaceState({"url": path}, path, baseURL + "/" + path)
 
-// Apply initial routing
-route(path)
-setShortcuts()
+withSession(() => {
+  // Apply initial routing
+  route(path)
+  setShortcuts()
 
-// Pre-load a random song when landing on the root URL so the user can
-// start listening with a single play click.
-if (path === "") {
-  loadRandomSong()
-}
+  // Pre-load a random song when landing on the root URL so the user can
+  // start listening with a single play click.
+  if (path === "") {
+    loadRandomSong()
+  }
 
-//Popstate
-window.addEventListener("popstate", (event: PopStateEvent) => {
-  if (event.state != null) {
-    route(event.state)
-  }
-  else {
-    // Handle page reload when state is null
-    const path = location.pathname.slice(baseURL.length + 1, location.pathname.length)
-    route(path)
-  }
+  //Popstate
+  window.addEventListener("popstate", (event: PopStateEvent) => {
+    if (event.state != null) {
+      route(event.state)
+    }
+    else {
+      // Handle page reload when state is null
+      const path = location.pathname.slice(baseURL.length + 1, location.pathname.length)
+      route(path)
+    }
+  })
 })

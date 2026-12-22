@@ -27,6 +27,12 @@ All under `/api`:
   (single-range `Range` requests get 206 Partial Content)
 - Rescan the music directory: `POST /reload`,
   then poll `GET /scan-status` until `scanning` is false
+- Accounts (see below): `GET /session`, `POST /login`, `POST /logout`,
+  `POST /password`
+- One's library: `PUT|DELETE /library/artists/<artist>`,
+  `/library/artists/<artist>/songs/<song>`, `/library/genres/<genre>`.
+  Lists of artists, songs and genres cover the library,
+  or with `?scope=all` the whole catalog.
 - Playlists: `GET /playlists` (`?artist=&title=` marks the ones containing
   that song), `POST /playlists`, `GET|PATCH|DELETE /playlists/<id>`,
   `PATCH /playlists/<id>/sort`, `POST|PUT /playlists/<id>/tracks`,
@@ -63,6 +69,32 @@ The top-level `make start` serves on http://localhost:7314,
 the others on http://localhost:7313 (`ROCKET_PORT` overrides both).
 Dev runs keep their database in `server/tunediver.db`,
 separate from an installed instance's.
+
+
+### Accounts
+
+By default there are no accounts,
+and whoever can reach the server can use everything.
+With `ROCKET_REQUIRE_LOGIN=true`, users have to log in.
+They share one catalog, and each has their own playlists and library.
+Lists show only the library ("Mine").
+Under "All", users can search and play everything
+and add songs, artists or genres to their library.
+
+Accounts are managed on the server, also while it is running,
+with the same `ROCKET_DB_PATH` it uses.
+`add` and `passwd` read the password from standard input:
+
+```sh
+tunediver-api user add adrian
+tunediver-api user add dad
+tunediver-api user list
+```
+
+The first account takes over the existing playlists and gets all songs,
+including those added to the music directory later.
+Everybody else starts with an empty library.
+Files that are moved or retagged stay in the libraries they are in.
 
 
 ### Auto-start at Login on macOS
@@ -203,7 +235,8 @@ For a server that already runs [Traefik] in Docker (so ports 80 and 443
 are taken) or where you have no sudo, `deploy/docker/` does the same as
 above as a single container:
 it mounts the newest archive, runs Tunediver on it,
-and Traefik routes a hostname to it with HTTPS and basic auth.
+and Traefik routes a hostname to it with HTTPS.
+Users log in with [accounts](#accounts).
 Every 15 minutes the container checks the mount and the repository.
 It exits when the mount stops answering or a newer archive exists,
 and Docker's restart policy brings it back on a fresh mount.
@@ -214,18 +247,18 @@ and Docker's restart policy brings it back on a fresh mount.
 2. `cp deploy/docker/config.env.example deploy/docker/config.env`
    and fill it in, including Traefik's network, entrypoint and
    certificate resolver.
-3. `cd deploy/docker && make deploy`
-   (needs [uv] locally, to hash the password).
+3. `cd deploy/docker && make deploy`.
+   The first deploy creates the account `AUTH_USER`.
    The compose project lives in `~/Docker/tunediver` on the server.
    The image is built there, so the server needs a few GB of free disk
    and about 2 GB of free memory during the build.
 4. Optional: `make seed-db`, as above.
 
+`make user ARGS="add dad"` creates further accounts,
+`make user` lists all account commands.
 `make status` and `make logs` show what it does.
 The container needs `/dev/fuse`, `SYS_ADMIN` and no AppArmor profile
 for `borg mount`.
-
-[uv]: https://docs.astral.sh/uv/
 
 
 ## Project Structure

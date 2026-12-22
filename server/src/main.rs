@@ -1,6 +1,9 @@
 #[macro_use]
 extern crate rocket;
+#[cfg(test)]
+mod account_tests;
 mod db;
+mod users;
 mod waveform;
 
 use rocket::serde::{json::Json, Deserialize, Serialize};
@@ -9,10 +12,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rust_embed::RustEmbed;
+
+use users::{Maintainer, View, Viewer};
 
 use lofty::ape::ApeTag;
 use lofty::config::ParseOptions;
@@ -90,6 +95,11 @@ struct AppConfig {
   // determinate progress bar instead of an indefinite spinner.
   scan_processed: Arc<AtomicUsize>,
   scan_total: Arc<AtomicUsize>,
+  // Whether the server has accounts and only answers logged-in users (see
+  // users.rs).
+  require_login: bool,
+  // Lets scripts on the server start and watch scans without an account.
+  api_token: Option<String>,
 }
 
 // Helper function to check if a file is an audio file. Includes a few
@@ -621,7 +631,22 @@ fn run_scan(
     HashMap::new()
   });
 
-  let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
+  let on_disk: HashSet<String> = paths
+    .iter()
+    .map(|path| path.to_string_lossy().into_owned())
+    .collect();
+
+  // Only a complete, non-empty walk is evidence that a cached file is gone. A
+  // partial walk (transient read failure on the slow/removable microSD) or an
+  // empty result almost always means the volume wasn't fully readable, not
+  // that the user deleted their music.
+  let trustworthy = walk_complete && !paths.is_empty();
+  let moved_from = if trustworthy {
+    vanished_by_stamp(&existing, &on_disk)
+  } else {
+    HashMap::new()
+  };
+
   let mut changed = 0usize;
   for path in &paths {
     // Count every file examined (skipped or re-read) so the bar tracks how
@@ -629,7 +654,6 @@ fn run_scan(
     scan_processed.fetch_add(1, Ordering::SeqCst);
     let path_str = path.to_string_lossy().to_string();
     let (mtime, size) = file_stamp(path);
-    seen.insert(path_str.clone());
 
     // Skip files that are unchanged since the last scan — but only if they
     // were also read by the current tag-reading version. A stale `tags_v`
@@ -664,21 +688,29 @@ fn run_scan(
     };
     if let Err(e) = db::upsert_track(&conn, &track) {
       eprintln!("Scan: failed to cache {}: {}", track.path, e);
+    } else if !existing.contains_key(&track.path) {
+      // A moved file stays in the libraries it was in.
+      let assigned = match moved_from.get(&(mtime, size)) {
+        Some(old_path) => {
+          db::copy_library_entries(&conn, old_path, &track.path)
+        }
+        None => db::add_new_track(&conn, &track.path),
+      };
+      if let Err(e) = assigned {
+        eprintln!("Scan: failed to assign {}: {}", track.path, e);
+      }
     }
     changed += 1;
   }
 
   // Drop rows for files that disappeared from disk — but only when we trust
-  // the walk. A partial walk (transient read failure on the slow/removable
-  // microSD) or an empty result almost always means the volume wasn't fully
-  // readable, not that the user deleted their music. Pruning then would wipe
-  // cached tracks and make them vanish from the UI until a later full scan,
-  // which is exactly the data-loss this guard prevents. New/changed files
-  // found above are still upserted; only the destructive prune is skipped.
-  let trustworthy = walk_complete && !paths.is_empty();
+  // the walk. Pruning otherwise would wipe cached tracks and make them vanish
+  // from the UI until a later full scan, and from the users' libraries for
+  // good. New/changed files found above are still upserted; only the
+  // destructive prune is skipped.
   if trustworthy {
     for path_str in existing.keys() {
-      if !seen.contains(path_str) {
+      if !on_disk.contains(path_str) {
         if let Err(e) = db::delete_track(&conn, path_str) {
           eprintln!("Scan: failed to remove {}: {}", path_str, e);
         }
@@ -716,6 +748,29 @@ fn run_scan(
     }
     Err(e) => eprintln!("Scan: failed to rebuild catalog: {}", e),
   }
+}
+
+// Cached files that are gone from disk, by (mtime, size). A new file with the
+// same stamp is the old one, moved. Stamps shared by several vanished files are
+// left out, as are those of files that couldn't be stat'd.
+fn vanished_by_stamp<'a>(
+  existing: &'a HashMap<String, db::TagStamp>,
+  on_disk: &HashSet<String>,
+) -> HashMap<(i64, i64), &'a str> {
+  let mut by_stamp: HashMap<(i64, i64), Option<&str>> = HashMap::new();
+  for (path, (mtime, size, _)) in existing {
+    if on_disk.contains(path) || *size == 0 {
+      continue;
+    }
+    by_stamp
+      .entry((*mtime, *size))
+      .and_modify(|unique| *unique = None)
+      .or_insert(Some(path));
+  }
+  by_stamp
+    .into_iter()
+    .filter_map(|(stamp, path)| Some((stamp, path?)))
+    .collect()
 }
 
 // Fill in the full release date for rows cached before the column existed, so
@@ -766,9 +821,9 @@ fn backfill_release_dates(
 impl Catalog {
   // Unique artists, sorted alphabetically (case-insensitive) via BTreeSet
   // ordering. IDs are sequential in the returned slice.
-  fn list_artists(&self) -> Vec<Artist> {
+  fn list_artists(&self, view: &View) -> Vec<Artist> {
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for track in &self.tracks {
+    for track in self.tracks.iter().filter(|t| view.shows(t)) {
       for name in &track.artists {
         names.insert(name.clone());
       }
@@ -786,9 +841,9 @@ impl Catalog {
 
   // Unique genres, sorted via BTreeSet ordering. IDs are sequential in the
   // returned slice. Tracks without a genre tag contribute nothing.
-  fn list_genres(&self) -> Vec<Genre> {
+  fn list_genres(&self, view: &View) -> Vec<Genre> {
     let mut names: BTreeSet<String> = BTreeSet::new();
-    for track in &self.tracks {
+    for track in self.tracks.iter().filter(|t| view.shows(t)) {
       for name in &track.genres {
         names.insert(name.clone());
       }
@@ -805,24 +860,25 @@ impl Catalog {
   }
 
   // Tracks tagged with `genre`, in catalog order.
-  fn tracks_by_genre(&self, genre: &str) -> Vec<&Track> {
+  fn tracks_by_genre(&self, genre: &str, view: &View) -> Vec<&Track> {
     self
       .tracks
       .iter()
-      .filter(|t| t.genres.iter().any(|g| g == genre))
+      .filter(|t| view.shows(t) && t.genres.iter().any(|g| g == genre))
       .collect()
   }
 
   // Tracks belonging to `artist`, in catalog order.
-  fn tracks_by_artist(&self, artist: &str) -> Vec<&Track> {
+  fn tracks_by_artist(&self, artist: &str, view: &View) -> Vec<&Track> {
     self
       .tracks
       .iter()
-      .filter(|t| artists_match(&t.artists, artist))
+      .filter(|t| view.shows(t) && artists_match(&t.artists, artist))
       .collect()
   }
 
-  // Find a track by artist + url-encoded slug. For a track with a unique
+  // Find a track by artist + url-encoded slug, in anybody's library: a user
+  // can open and play what they might want to add to theirs. For a track with a unique
   // (artist, title) the slug is just its title; files that share an
   // (artist, title) carry a path-derived discriminator (see
   // `assign_track_slugs`), so each resolves to its own file rather than all
@@ -882,9 +938,13 @@ struct PlaylistFile {
   playlists: Vec<Playlist>,
 }
 
+// The playlists of all users, read from the database for each request. They are
+// deliberately not cached in memory: the `user` command creates and deletes
+// their owners while the server runs.
 struct PlaylistStore {
   pool: db::Pool,
-  playlists: RwLock<Vec<Playlist>>,
+  // Held while playlists are read, changed and written back.
+  write_lock: Mutex<()>,
 }
 
 fn now_secs() -> u64 {
@@ -941,58 +1001,85 @@ fn import_playlists_json(path: &Path) -> Option<Vec<Playlist>> {
 }
 
 impl PlaylistStore {
-  // Load playlists from the cache database. On first run (empty table) the
-  // legacy `playlists.json` — if present — is imported once and persisted to
-  // the DB; the JSON file is left in place as a backup.
-  fn load(pool: db::Pool, json_fallback: &Path) -> Self {
-    let mut playlists = match pool.get() {
-      Ok(conn) => db::load_playlists(&conn).unwrap_or_else(|e| {
-        eprintln!("Warning: could not load playlists from cache: {}", e);
-        Vec::new()
-      }),
-      Err(e) => {
-        eprintln!("Warning: cache connection unavailable: {}", e);
-        Vec::new()
-      }
-    };
-
-    if playlists.is_empty() {
-      if let Some(imported) = import_playlists_json(json_fallback) {
-        if !imported.is_empty() {
-          if let Ok(conn) = pool.get() {
-            if let Err(e) = db::save_playlists(&conn, &imported) {
-              eprintln!("Failed to import playlists into cache: {}", e);
-            }
-          }
-          println!(
-            "Imported {} playlist(s) from {}",
-            imported.len(),
-            json_fallback.display()
-          );
-          playlists = imported;
-        }
-      }
+  // On first run (no playlists and no users yet) the legacy `playlists.json` —
+  // if present — is imported once; the JSON file is left in place as a backup.
+  fn new(pool: db::Pool, json_fallback: &Path) -> Self {
+    if let Err(e) = import_legacy_playlists(&pool, json_fallback) {
+      eprintln!("Failed to import playlists: {}", e);
     }
-
     PlaylistStore {
       pool,
-      playlists: RwLock::new(playlists),
+      write_lock: Mutex::new(()),
     }
   }
 
-  // Persist the full playlist set to the cache database. Fails with a log line
-  // — persistence is best-effort and the in-memory state remains authoritative
-  // for the current process.
-  fn save(&self, playlists: &[Playlist]) {
-    match self.pool.get() {
-      Ok(conn) => {
-        if let Err(e) = db::save_playlists(&conn, playlists) {
-          eprintln!("Failed to save playlists: {}", e);
-        }
-      }
-      Err(e) => eprintln!("Failed to get cache connection: {}", e),
-    }
+  // All playlists of `owner` (see `Viewer::id`).
+  fn load(&self, owner: Option<i64>) -> Result<Vec<Playlist>, Status> {
+    let conn = self.pool.get().map_err(|e| {
+      eprintln!("Failed to get database connection: {}", e);
+      Status::ServiceUnavailable
+    })?;
+    db::load_playlists(&conn, owner).map_err(|e| {
+      eprintln!("Failed to load playlists: {}", e);
+      Status::InternalServerError
+    })
   }
+
+  // Let `change` modify the playlists of `owner`, and save them unless it fails.
+  fn update<T>(
+    &self,
+    owner: Option<i64>,
+    change: impl FnOnce(&mut Vec<Playlist>) -> Result<T, Status>,
+  ) -> Result<T, Status> {
+    let _guard = self.write_lock.lock().expect("playlists lock poisoned");
+    let mut playlists = self.load(owner)?;
+    let result = change(&mut playlists)?;
+    let conn = self.pool.get().map_err(|e| {
+      eprintln!("Failed to get database connection: {}", e);
+      Status::ServiceUnavailable
+    })?;
+    db::save_playlists(&conn, owner, &playlists).map_err(|e| {
+      eprintln!("Failed to save playlists: {}", e);
+      Status::InternalServerError
+    })?;
+    Ok(result)
+  }
+
+  // Like `update`, for a single playlist. 404 if `owner` has none with that id.
+  fn update_one<T>(
+    &self,
+    owner: Option<i64>,
+    id: &str,
+    change: impl FnOnce(&mut Playlist) -> Result<T, Status>,
+  ) -> Result<T, Status> {
+    self.update(owner, |playlists| {
+      let playlist = playlists
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or(Status::NotFound)?;
+      change(playlist)
+    })
+  }
+}
+
+fn import_legacy_playlists(
+  pool: &db::Pool,
+  json_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+  let conn = pool.get()?;
+  if !db::may_import_playlists(&conn)? {
+    return Ok(());
+  }
+  let imported = import_playlists_json(json_path).unwrap_or_default();
+  if !imported.is_empty() {
+    db::save_playlists(&conn, None, &imported)?;
+    println!(
+      "Imported {} playlist(s) from {}",
+      imported.len(),
+      json_path.display()
+    );
+  }
+  Ok(())
 }
 
 // Short, stable, URL-safe discriminator derived from a track's file path,
@@ -1038,7 +1125,7 @@ fn assign_track_slugs(tracks: &mut [Track]) {
   }
 }
 
-fn track_to_song(track: &Track) -> Song {
+fn track_to_song(track: &Track, view: &View) -> Song {
   let primary = primary_artist(&track.artists);
   Song {
     id: track.id,
@@ -1054,6 +1141,7 @@ fn track_to_song(track: &Track) -> Song {
       .release_date
       .clone()
       .or_else(|| track.year.map(|y| y.to_string())),
+    in_library: view.in_library(track),
   }
 }
 
@@ -1107,6 +1195,9 @@ struct Song {
   // those and sorts them last.
   #[serde(skip_serializing_if = "Option::is_none")]
   release_date: Option<String>,
+  // Whether the song is in the user's library; absent without accounts.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  in_library: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1148,6 +1239,9 @@ struct SingleSong {
   format: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   file_size: Option<i64>,
+  // Whether the song is in the user's library; absent without accounts.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  in_library: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1174,8 +1268,15 @@ struct ArtistInfo {
   bio: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   country: Option<String>,
-  // How many catalog tracks credit this artist.
+  // How many of the tracks in view (the user's library, or the whole catalog)
+  // credit this artist.
   song_count: usize,
+  // How many do in the user's library and in the whole catalog, telling whether
+  // there is anything to remove or add. Absent without accounts.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  library_count: Option<usize>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  catalog_count: Option<usize>,
   // Oldest and newest release year among those tracks. Absent when none of
   // them carries a parseable date tag; both are equal for a single year.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -1200,19 +1301,24 @@ struct ErrorResponse {
 }
 
 #[get("/artists")]
-fn get_artists(config: &State<AppConfig>) -> Json<ArtistResponse> {
+fn get_artists(view: View, config: &State<AppConfig>) -> Json<ArtistResponse> {
   Json(ArtistResponse {
     error: false,
-    data: config.catalog.read().unwrap().list_artists(),
+    data: config.catalog.read().unwrap().list_artists(&view),
   })
 }
 
 // All songs in the catalog, sorted alphabetically by title
 // (case-insensitive) so the "Songs" tab can display a flat list.
 #[get("/songs")]
-fn get_all_songs(config: &State<AppConfig>) -> Json<SongResponse> {
+fn get_all_songs(view: View, config: &State<AppConfig>) -> Json<SongResponse> {
   let catalog = config.catalog.read().unwrap();
-  let mut songs: Vec<Song> = catalog.tracks.iter().map(track_to_song).collect();
+  let mut songs: Vec<Song> = catalog
+    .tracks
+    .iter()
+    .filter(|track| view.shows(track))
+    .map(|track| track_to_song(track, &view))
+    .collect();
   songs.sort_by(|a, b| {
     a.title
       .to_lowercase()
@@ -1227,10 +1333,10 @@ fn get_all_songs(config: &State<AppConfig>) -> Json<SongResponse> {
 }
 
 #[get("/genres")]
-fn get_genres(config: &State<AppConfig>) -> Json<GenreResponse> {
+fn get_genres(view: View, config: &State<AppConfig>) -> Json<GenreResponse> {
   Json(GenreResponse {
     error: false,
-    data: config.catalog.read().unwrap().list_genres(),
+    data: config.catalog.read().unwrap().list_genres(&view),
   })
 }
 
@@ -1239,6 +1345,7 @@ fn get_genres(config: &State<AppConfig>) -> Json<GenreResponse> {
 #[get("/genres/<genre>/songs")]
 fn get_genre_songs(
   genre: &str,
+  view: View,
   config: &State<AppConfig>,
 ) -> Json<SongResponse> {
   let decoded_genre = urlencoding::decode(genre)
@@ -1247,9 +1354,9 @@ fn get_genre_songs(
 
   let catalog = config.catalog.read().unwrap();
   let mut songs: Vec<Song> = catalog
-    .tracks_by_genre(&decoded_genre)
+    .tracks_by_genre(&decoded_genre, &view)
     .into_iter()
-    .map(track_to_song)
+    .map(|track| track_to_song(track, &view))
     .collect();
   songs.sort_by(|a, b| {
     a.title
@@ -1272,6 +1379,7 @@ fn get_genre_songs(
 #[get("/artists/<artist>/songs")]
 fn get_artist_songs(
   artist: &str,
+  view: View,
   config: &State<AppConfig>,
 ) -> Json<SongResponse> {
   let decoded_artist = urlencoding::decode(artist)
@@ -1280,9 +1388,9 @@ fn get_artist_songs(
 
   let catalog = config.catalog.read().unwrap();
   let mut songs: Vec<Song> = catalog
-    .tracks_by_artist(&decoded_artist)
+    .tracks_by_artist(&decoded_artist, &view)
     .into_iter()
-    .map(track_to_song)
+    .map(|track| track_to_song(track, &view))
     .collect();
   songs.sort_by(|a, b| {
     match (&a.release_date, &b.release_date) {
@@ -1301,6 +1409,7 @@ fn get_artist_songs(
 fn get_song(
   artist: &str,
   song: &str,
+  viewer: Viewer,
   config: &State<AppConfig>,
 ) -> Json<SingleSongResponse> {
   let decoded_artist = urlencoding::decode(artist)
@@ -1412,6 +1521,10 @@ fn get_song(
             // A cached size of 0 is a not-yet-stamped placeholder, not a real
             // empty file; suppress it so the UI omits the row.
             file_size: file_size.filter(|&s| s > 0),
+            in_library: viewer.id().and_then(|user_id| {
+              let conn = config.pool.get().ok()?;
+              db::is_in_library(&conn, user_id, &path_str).ok()
+            }),
           },
         })
       }
@@ -1435,6 +1548,7 @@ fn get_song(
           channels: None,
           format: None,
           file_size: None,
+          in_library: None,
         },
       }),
     }
@@ -1466,6 +1580,7 @@ fn get_song(
 fn get_song_cover(
   artist: &str,
   song: &str,
+  _viewer: Viewer,
   config: &State<AppConfig>,
 ) -> Result<(ContentType, Vec<u8>), NotFound<String>> {
   let decoded_artist = urlencoding::decode(artist)
@@ -1519,6 +1634,7 @@ struct WaveformResponse {
 async fn get_song_waveform(
   artist: &str,
   song: &str,
+  _viewer: Viewer,
   config: &State<AppConfig>,
 ) -> Result<Json<WaveformResponse>, NotFound<String>> {
   let decoded_artist = urlencoding::decode(artist)
@@ -1642,6 +1758,7 @@ struct SongMetadataResponse {
 async fn get_song_metadata(
   artist: &str,
   song: &str,
+  _viewer: Viewer,
   config: &State<AppConfig>,
 ) -> Result<Json<SongMetadataResponse>, NotFound<String>> {
   let decoded_artist = urlencoding::decode(artist)
@@ -2305,6 +2422,7 @@ fn push_pictures(
 #[get("/artists/<artist>")]
 fn get_artist_info(
   artist: &str,
+  view: View,
   config: &State<AppConfig>,
 ) -> Json<ArtistInfoResponse> {
   let decoded = urlencoding::decode(artist)
@@ -2312,7 +2430,20 @@ fn get_artist_info(
     .unwrap_or_else(|_| artist.to_string());
 
   let catalog = config.catalog.read().unwrap();
-  let tracks = catalog.tracks_by_artist(&decoded);
+  let everything = catalog.tracks_by_artist(&decoded, &View::everything());
+  let count_in_library = |tracks: &[&Track]| {
+    // `None` as soon as one track has no answer, i.e. without accounts.
+    tracks
+      .iter()
+      .map(|track| view.in_library(track).map(usize::from))
+      .sum::<Option<usize>>()
+  };
+  let library_count = count_in_library(&everything);
+  let catalog_count = library_count.map(|_| everything.len());
+  let tracks: Vec<&Track> = everything
+    .into_iter()
+    .filter(|track| view.shows(track))
+    .collect();
 
   // Genre counts keyed by name; BTreeMap so equally-used genres come out in
   // alphabetical order after the count sort below.
@@ -2343,6 +2474,8 @@ fn get_artist_info(
       bio: None,
       country: None,
       song_count: tracks.len(),
+      library_count,
+      catalog_count,
       first_year: years.iter().min().copied(),
       last_year: years.iter().max().copied(),
       genres,
@@ -2368,7 +2501,10 @@ struct ReloadResponse {
 // it completes. Used when files are added/removed/retagged on disk while the
 // server runs, so the UI can pick up changes without a restart.
 #[post("/reload")]
-fn reload_catalog(config: &State<AppConfig>) -> Json<ReloadResponse> {
+fn reload_catalog(
+  _maintainer: Maintainer,
+  config: &State<AppConfig>,
+) -> Json<ReloadResponse> {
   spawn_scan(
     config.pool.clone(),
     config.music_path.clone(),
@@ -2404,7 +2540,10 @@ struct ScanStatusResponse {
 // the UI can keep the reload button spinning until the scan finishes and then
 // refresh.
 #[get("/scan-status")]
-fn scan_status(config: &State<AppConfig>) -> Json<ScanStatusResponse> {
+fn scan_status(
+  _maintainer: Maintainer,
+  config: &State<AppConfig>,
+) -> Json<ScanStatusResponse> {
   Json(ScanStatusResponse {
     data: ScanStatusData {
       scanning: config.scanning.load(Ordering::SeqCst),
@@ -2595,34 +2734,38 @@ fn hydrate(playlist: &Playlist, catalog: &Catalog) -> PlaylistDetail {
 fn list_playlists(
   artist: Option<&str>,
   title: Option<&str>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
-) -> Json<PlaylistListResponse> {
-  let playlists = store.playlists.read().expect("playlists lock poisoned");
+) -> Result<Json<PlaylistListResponse>, Status> {
+  let playlists = store.load(viewer.id())?;
   let contains = match (artist, title) {
     (Some(a), Some(t)) if !a.is_empty() && !t.is_empty() => Some((a, t)),
     _ => None,
   };
-  Json(PlaylistListResponse {
+  Ok(Json(PlaylistListResponse {
     data: playlists.iter().map(|p| summarize(p, contains)).collect(),
-  })
+  }))
 }
 
-// Export all playlists as a single JSON document in the same shape as the
+// Export all of the user's playlists as a single JSON document in the same shape as the
 // legacy `playlists.json` import format, so users can back them up and
 // re-import them elsewhere. The static `export` segment outranks the dynamic
 // `/playlists/<id>` route, so there is no collision.
 #[get("/playlists/export")]
-fn export_playlists(store: &State<PlaylistStore>) -> Json<PlaylistFile> {
-  let playlists = store.playlists.read().expect("playlists lock poisoned");
-  Json(PlaylistFile {
+fn export_playlists(
+  viewer: Viewer,
+  store: &State<PlaylistStore>,
+) -> Result<Json<PlaylistFile>, Status> {
+  Ok(Json(PlaylistFile {
     version: 1,
-    playlists: playlists.clone(),
-  })
+    playlists: store.load(viewer.id())?,
+  }))
 }
 
 #[post("/playlists", data = "<input>")]
 fn create_playlist(
   input: Json<CreatePlaylistInput>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
 ) -> Result<Created<Json<PlaylistDetailResponse>>, Status> {
   let name = input.name.trim();
@@ -2648,10 +2791,10 @@ fn create_playlist(
     sort_order: playlist.sort_order.clone(),
   };
 
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  playlists.push(playlist);
-  store.save(&playlists);
-  drop(playlists);
+  store.update(viewer.id(), |playlists| {
+    playlists.push(playlist);
+    Ok(())
+  })?;
 
   Ok(Created::new(location).body(Json(PlaylistDetailResponse { data: detail })))
 }
@@ -2659,10 +2802,11 @@ fn create_playlist(
 #[get("/playlists/<id>")]
 fn get_playlist(
   id: &str,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
-  let playlists = store.playlists.read().expect("playlists lock poisoned");
+  let playlists = store.load(viewer.id())?;
   let playlist = playlists
     .iter()
     .find(|p| p.id == id)
@@ -2676,6 +2820,7 @@ fn get_playlist(
 fn rename_playlist(
   id: &str,
   input: Json<RenamePlaylistInput>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
@@ -2684,15 +2829,11 @@ fn rename_playlist(
     return Err(Status::BadRequest);
   }
 
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let playlist = playlists
-    .iter_mut()
-    .find(|p| p.id == id)
-    .ok_or(Status::NotFound)?;
-  playlist.name = name.to_string();
-  playlist.updated_at = now_secs();
-  let detail = hydrate(playlist, &config.catalog.read().unwrap());
-  store.save(&playlists);
+  let detail = store.update_one(viewer.id(), id, |playlist| {
+    playlist.name = name.to_string();
+    playlist.updated_at = now_secs();
+    Ok(hydrate(playlist, &config.catalog.read().unwrap()))
+  })?;
   Ok(Json(PlaylistDetailResponse { data: detail }))
 }
 
@@ -2703,6 +2844,7 @@ fn rename_playlist(
 fn set_playlist_sort(
   id: &str,
   input: Json<SetPlaylistSortInput>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
@@ -2711,36 +2853,34 @@ fn set_playlist_sort(
     return Err(Status::BadRequest);
   }
 
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let playlist = playlists
-    .iter_mut()
-    .find(|p| p.id == id)
-    .ok_or(Status::NotFound)?;
-  playlist.sort_order = Some(sort.to_string());
-  let detail = hydrate(playlist, &config.catalog.read().unwrap());
-  store.save(&playlists);
+  let detail = store.update_one(viewer.id(), id, |playlist| {
+    playlist.sort_order = Some(sort.to_string());
+    Ok(hydrate(playlist, &config.catalog.read().unwrap()))
+  })?;
   Ok(Json(PlaylistDetailResponse { data: detail }))
 }
 
 #[delete("/playlists/<id>")]
 fn delete_playlist(
   id: &str,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
 ) -> Result<NoContent, Status> {
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let before = playlists.len();
-  playlists.retain(|p| p.id != id);
-  if playlists.len() == before {
-    return Err(Status::NotFound);
-  }
-  store.save(&playlists);
-  Ok(NoContent)
+  store.update(viewer.id(), |playlists| {
+    let before = playlists.len();
+    playlists.retain(|p| p.id != id);
+    if playlists.len() == before {
+      return Err(Status::NotFound);
+    }
+    Ok(NoContent)
+  })
 }
 
 #[post("/playlists/<id>/tracks", data = "<input>")]
 fn add_playlist_track(
   id: &str,
   input: Json<TrackRefInput>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
@@ -2750,38 +2890,34 @@ fn add_playlist_track(
     return Err(Status::BadRequest);
   }
 
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let playlist = playlists
-    .iter_mut()
-    .find(|p| p.id == id)
-    .ok_or(Status::NotFound)?;
-  // Distinct pinned copies of the same (artist, title) may coexist; the same
-  // copy (or the same unpinned ref) twice is a conflict.
-  let slug = input_slug(&input.slug);
-  if playlist
-    .tracks
-    .iter()
-    .any(|t| t.artist == artist && t.title == title && t.slug == slug)
-  {
-    return Err(Status::Conflict);
-  }
-  playlist.tracks.push(TrackRef {
-    artist: artist.to_string(),
-    title: title.to_string(),
-    slug,
-    added_at: Some(
-      input
-        .added_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(now_iso8601),
-    ),
-  });
-  playlist.updated_at = now_secs();
-  let detail = hydrate(playlist, &config.catalog.read().unwrap());
-  store.save(&playlists);
+  let detail = store.update_one(viewer.id(), id, |playlist| {
+    // Distinct pinned copies of the same (artist, title) may coexist; the same
+    // copy (or the same unpinned ref) twice is a conflict.
+    let slug = input_slug(&input.slug);
+    if playlist
+      .tracks
+      .iter()
+      .any(|t| t.artist == artist && t.title == title && t.slug == slug)
+    {
+      return Err(Status::Conflict);
+    }
+    playlist.tracks.push(TrackRef {
+      artist: artist.to_string(),
+      title: title.to_string(),
+      slug,
+      added_at: Some(
+        input
+          .added_at
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(str::to_string)
+          .unwrap_or_else(now_iso8601),
+      ),
+    });
+    playlist.updated_at = now_secs();
+    Ok(hydrate(playlist, &config.catalog.read().unwrap()))
+  })?;
   Ok(Json(PlaylistDetailResponse { data: detail }))
 }
 
@@ -2789,21 +2925,18 @@ fn add_playlist_track(
 fn remove_playlist_track(
   id: &str,
   index: usize,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let playlist = playlists
-    .iter_mut()
-    .find(|p| p.id == id)
-    .ok_or(Status::NotFound)?;
-  if index >= playlist.tracks.len() {
-    return Err(Status::NotFound);
-  }
-  playlist.tracks.remove(index);
-  playlist.updated_at = now_secs();
-  let detail = hydrate(playlist, &config.catalog.read().unwrap());
-  store.save(&playlists);
+  let detail = store.update_one(viewer.id(), id, |playlist| {
+    if index >= playlist.tracks.len() {
+      return Err(Status::NotFound);
+    }
+    playlist.tracks.remove(index);
+    playlist.updated_at = now_secs();
+    Ok(hydrate(playlist, &config.catalog.read().unwrap()))
+  })?;
   Ok(Json(PlaylistDetailResponse { data: detail }))
 }
 
@@ -2811,27 +2944,24 @@ fn remove_playlist_track(
 fn reorder_playlist_tracks(
   id: &str,
   input: Json<Vec<TrackRefInput>>,
+  viewer: Viewer,
   store: &State<PlaylistStore>,
   config: &State<AppConfig>,
 ) -> Result<Json<PlaylistDetailResponse>, Status> {
-  let mut playlists = store.playlists.write().expect("playlists lock poisoned");
-  let playlist = playlists
-    .iter_mut()
-    .find(|p| p.id == id)
-    .ok_or(Status::NotFound)?;
-  playlist.tracks = input
-    .into_inner()
-    .into_iter()
-    .map(|t| TrackRef {
-      slug: input_slug(&t.slug),
-      artist: t.artist,
-      title: t.title,
-      added_at: t.added_at,
-    })
-    .collect();
-  playlist.updated_at = now_secs();
-  let detail = hydrate(playlist, &config.catalog.read().unwrap());
-  store.save(&playlists);
+  let detail = store.update_one(viewer.id(), id, |playlist| {
+    playlist.tracks = input
+      .into_inner()
+      .into_iter()
+      .map(|t| TrackRef {
+        slug: input_slug(&t.slug),
+        artist: t.artist,
+        title: t.title,
+        added_at: t.added_at,
+      })
+      .collect();
+    playlist.updated_at = now_secs();
+    Ok(hydrate(playlist, &config.catalog.read().unwrap()))
+  })?;
   Ok(Json(PlaylistDetailResponse { data: detail }))
 }
 
@@ -2840,6 +2970,14 @@ fn not_found() -> Json<ErrorResponse> {
   Json(ErrorResponse {
     error: true,
     data: "Something went wrong".to_string(),
+  })
+}
+
+#[catch(401)]
+fn unauthorized() -> Json<ErrorResponse> {
+  Json(ErrorResponse {
+    error: true,
+    data: "Login required".to_string(),
   })
 }
 
@@ -2935,6 +3073,7 @@ fn static_files(
 async fn get_music_file(
   artist: &str,
   song: &str,
+  _viewer: Viewer,
   range: RangeRequest,
   config: &State<AppConfig>,
 ) -> Option<AudioFileResponse> {
@@ -3179,20 +3318,65 @@ fn default_db_path() -> PathBuf {
   PathBuf::from("tunediver.db")
 }
 
-#[launch]
-fn rocket() -> _ {
-  // Read configuration from Rocket.toml
-  let figment = rocket::Config::figment();
-  let music_path: String = figment
-    .extract_inner("music_path")
-    .unwrap_or_else(|_| String::from("music"));
+// `tunediver-api` runs the server, `tunediver-api user …` manages its accounts.
+#[rocket::main]
+async fn main() -> std::process::ExitCode {
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  let result = match args.split_first() {
+    None => build_rocket(rocket::Config::figment())
+      .launch()
+      .await
+      .map(|_| ())
+      .map_err(|e| e.pretty_print().to_string()),
+    Some((command, rest)) if command == "user" => {
+      let figment = rocket::Config::figment();
+      let (db_path, _) = configured_paths(&figment);
+      db::open_pool(&db_path)
+        .map_err(|e| format!("Could not open {}: {e}", db_path.display()))
+        .and_then(|pool| users::run_command(rest, &pool))
+    }
+    Some((command, _)) => Err(format!(
+      "Unknown command: {command}\nUsage: tunediver-api [user …]"
+    )),
+  };
+  match result {
+    Ok(()) => std::process::ExitCode::SUCCESS,
+    Err(message) => {
+      eprintln!("{message}");
+      std::process::ExitCode::FAILURE
+    }
+  }
+}
 
-  println!("Starting Tunediver with music path: {}", music_path);
-
-  let db_path: PathBuf = figment
+// Paths of the database and the music directory.
+fn configured_paths(figment: &rocket::figment::Figment) -> (PathBuf, String) {
+  let db_path = figment
     .extract_inner::<String>("db_path")
     .map(PathBuf::from)
     .unwrap_or_else(|_| default_db_path());
+  let music_path = figment
+    .extract_inner("music_path")
+    .unwrap_or_else(|_| String::from("music"));
+  (db_path, music_path)
+}
+
+fn build_rocket(
+  figment: rocket::figment::Figment,
+) -> rocket::Rocket<rocket::Build> {
+  let (db_path, music_path) = configured_paths(&figment);
+  // A setting that is there but malformed must not leave the server open.
+  let require_login = figment.contains("require_login")
+    && figment
+      .extract_inner("require_login")
+      .expect("require_login must be true or false");
+  let api_token: Option<String> = figment.contains("api_token").then(|| {
+    figment
+      .extract_inner("api_token")
+      .expect("api_token must be a string")
+  });
+
+  println!("Starting Tunediver with music path: {}", music_path);
+
   println!("Using database: {}", db_path.display());
   let pool = db::open_pool(&db_path).expect("Failed to open database");
 
@@ -3215,7 +3399,7 @@ fn rocket() -> _ {
     .extract_inner::<String>("playlists_path")
     .map(PathBuf::from)
     .unwrap_or_else(|_| default_playlists_path(Path::new(&music_path)));
-  let playlist_store = PlaylistStore::load(pool.clone(), &playlists_path);
+  let playlist_store = PlaylistStore::new(pool.clone(), &playlists_path);
 
   let catalog = Arc::new(RwLock::new(catalog));
   let scanning = Arc::new(AtomicBool::new(false));
@@ -3266,9 +3450,11 @@ fn rocket() -> _ {
     scanning,
     scan_processed,
     scan_total,
+    require_login,
+    api_token,
   };
 
-  rocket::build()
+  rocket::custom(figment)
     .mount("/", routes![index, static_files])
     .mount(
       "/api",
@@ -3298,8 +3484,10 @@ fn rocket() -> _ {
         reorder_playlist_tracks,
       ],
     )
-    .register("/", catchers![not_found])
+    .mount("/api", users::routes())
+    .register("/", catchers![not_found, unauthorized])
     .manage(config)
+    .manage(users::LoginThrottle::new())
     .manage(playlist_store)
 }
 
@@ -3665,13 +3853,16 @@ mod tests {
     };
 
     // Exactly two artist entries despite four distinct tag strings.
-    let names: Vec<String> =
-      catalog.list_artists().into_iter().map(|a| a.name).collect();
+    let names: Vec<String> = catalog
+      .list_artists(&View::everything())
+      .into_iter()
+      .map(|a| a.name)
+      .collect();
     assert_eq!(names, vec!["Bobby McFerrin", "Chick Corea"]);
 
     // Each artist's page gathers every track they appear on.
     let mcferrin: Vec<usize> = catalog
-      .tracks_by_artist("Bobby McFerrin")
+      .tracks_by_artist("Bobby McFerrin", &View::everything())
       .iter()
       .map(|t| t.id)
       .collect();
@@ -3679,7 +3870,7 @@ mod tests {
 
     // The original collaboration credit still resolves verbatim.
     assert!(catalog
-      .tracks_by_artist("Chick Corea / Bobby McFerrin")
+      .tracks_by_artist("Chick Corea / Bobby McFerrin", &View::everything())
       .iter()
       .any(|t| t.id == 3));
   }
@@ -3707,23 +3898,28 @@ mod tests {
 
     // Each genre appears once despite being shared across tracks; untagged
     // tracks contribute nothing.
-    let names: Vec<String> =
-      catalog.list_genres().into_iter().map(|g| g.name).collect();
+    let names: Vec<String> = catalog
+      .list_genres(&View::everything())
+      .into_iter()
+      .map(|g| g.name)
+      .collect();
     assert_eq!(names, vec!["Funk", "Jazz"]);
 
     // A multi-genre track surfaces under each of its genres.
     let funk: Vec<usize> = catalog
-      .tracks_by_genre("Funk")
+      .tracks_by_genre("Funk", &View::everything())
       .iter()
       .map(|t| t.id)
       .collect();
     assert_eq!(funk, vec![0, 3]);
     let jazz: Vec<usize> = catalog
-      .tracks_by_genre("Jazz")
+      .tracks_by_genre("Jazz", &View::everything())
       .iter()
       .map(|t| t.id)
       .collect();
     assert_eq!(jazz, vec![0, 1]);
-    assert!(catalog.tracks_by_genre("Polka").is_empty());
+    assert!(catalog
+      .tracks_by_genre("Polka", &View::everything())
+      .is_empty());
   }
 }

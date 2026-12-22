@@ -2,12 +2,12 @@
 //
 // The cache holds everything *except* the raw audio bytes: per-track tag
 // metadata (artist, title, lyrics, DATE_ADDED), embedded cover art, waveform
-// peaks, and the user's playlists. Requests serve from here so the
+// peaks, and the users' accounts, libraries and playlists. Requests serve from here so the
 // (potentially slow) audio files are only ever touched to stream audio. A
 // background scan keeps the `tracks` table in sync, re-reading tags only for
 // files whose mtime/size changed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use r2d2_sqlite::SqliteConnectionManager;
@@ -136,13 +136,33 @@ fn init_schema(conn: &Conn) -> rusqlite::Result<()> {
        format          TEXT,
        tags_v          INTEGER
      );
+     CREATE TABLE IF NOT EXISTS users (
+       id            INTEGER PRIMARY KEY,
+       name          TEXT NOT NULL UNIQUE COLLATE NOCASE,
+       password_hash TEXT NOT NULL,
+       -- Whether songs found by a scan go straight to the user's library.
+       gets_new_songs INTEGER NOT NULL DEFAULT 0,
+       created_at    INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS sessions (
+       token_hash TEXT PRIMARY KEY,
+       user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       created_at INTEGER NOT NULL
+     );
+     CREATE TABLE IF NOT EXISTS user_tracks (
+       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+       path    TEXT NOT NULL REFERENCES tracks(path) ON DELETE CASCADE,
+       PRIMARY KEY (user_id, path)
+     ) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS user_tracks_path ON user_tracks (path);
      CREATE TABLE IF NOT EXISTS playlists (
        id         TEXT PRIMARY KEY,
        name       TEXT NOT NULL,
        created_at INTEGER NOT NULL,
        updated_at INTEGER NOT NULL,
        position   INTEGER NOT NULL,
-       sort_order TEXT
+       sort_order TEXT,
+       user_id    INTEGER REFERENCES users(id) ON DELETE CASCADE
      );
      CREATE TABLE IF NOT EXISTS playlist_tracks (
        playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
@@ -192,6 +212,16 @@ fn init_schema(conn: &Conn) -> rusqlite::Result<()> {
   // "added-desc"); NULL means the client falls back to its default.
   if !column_exists(conn, "playlists", "sort_order")? {
     conn.execute("ALTER TABLE playlists ADD COLUMN sort_order TEXT", [])?;
+  }
+  // Migrate databases created before playlists had an owner. NULL is the owner
+  // in single-user mode; the first account created takes those playlists over
+  // (see `create_user`).
+  if !column_exists(conn, "playlists", "user_id")? {
+    conn.execute(
+      "ALTER TABLE playlists ADD COLUMN user_id INTEGER
+         REFERENCES users(id) ON DELETE CASCADE",
+      [],
+    )?;
   }
   // Migrate databases whose playlist ids still carry the legacy `pl_` prefix
   // (dropped in favour of bare hex ids). Ids are opaque, so stripping the
@@ -661,12 +691,18 @@ pub fn set_waveform(
 
 // Playlists -------------------------------------------------------------------
 
-pub fn load_playlists(conn: &Conn) -> rusqlite::Result<Vec<crate::Playlist>> {
+// The playlists of `owner`: a user's id, or `None` for the playlists of a
+// single-user instance. `IS` rather than `=` so that NULL matches NULL.
+pub fn load_playlists(
+  conn: &Conn,
+  owner: Option<i64>,
+) -> rusqlite::Result<Vec<crate::Playlist>> {
   let mut stmt = conn.prepare(
-    "SELECT id, name, created_at, updated_at, sort_order FROM playlists ORDER BY position",
+    "SELECT id, name, created_at, updated_at, sort_order FROM playlists
+     WHERE user_id IS ?1 ORDER BY position",
   )?;
   let metas: Vec<(String, String, i64, i64, Option<String>)> = stmt
-    .query_map([], |r| {
+    .query_map(params![owner], |r| {
       Ok((
         r.get::<_, String>(0)?,
         r.get::<_, String>(1)?,
@@ -711,27 +747,40 @@ fn load_playlist_tracks(
   rows.collect()
 }
 
-// Persist the full playlist set. The whole collection is small and only one
+// Whether the database is still untouched, i.e. a legacy import may run.
+pub fn may_import_playlists(conn: &Conn) -> rusqlite::Result<bool> {
+  conn.query_row(
+    "SELECT NOT EXISTS (SELECT 1 FROM playlists)
+       AND NOT EXISTS (SELECT 1 FROM users)",
+    [],
+    |r| r.get(0),
+  )
+}
+
+// Persist the full playlist set of `owner` (see `load_playlists`), leaving
+// everybody else's alone. A user's collection is small and only one
 // writer ever runs, so a delete-all + reinsert inside a transaction is the
 // simplest correct approach. The playlist_tracks rows are removed via the
 // ON DELETE CASCADE foreign key.
 pub fn save_playlists(
   conn: &Conn,
+  owner: Option<i64>,
   playlists: &[crate::Playlist],
 ) -> rusqlite::Result<()> {
   let tx = conn.unchecked_transaction()?;
-  tx.execute("DELETE FROM playlists", [])?;
+  tx.execute("DELETE FROM playlists WHERE user_id IS ?1", params![owner])?;
   for (pos, p) in playlists.iter().enumerate() {
     tx.execute(
-      "INSERT INTO playlists (id, name, created_at, updated_at, position, sort_order)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      "INSERT INTO playlists (id, name, created_at, updated_at, position, sort_order, user_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
       params![
         p.id,
         p.name,
         p.created_at as i64,
         p.updated_at as i64,
         pos as i64,
-        p.sort_order
+        p.sort_order,
+        owner
       ],
     )?;
     for (tpos, t) in p.tracks.iter().enumerate() {
@@ -743,6 +792,267 @@ pub fn save_playlists(
     }
   }
   tx.commit()?;
+  Ok(())
+}
+
+// Users ----------------------------------------------------------------------
+//
+// Accounts only matter when the server runs with `require_login`. The catalog
+// (`tracks`) is shared by everybody; `user_tracks` holds which of its tracks
+// each user has in their library.
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct User {
+  pub id: i64,
+  pub name: String,
+}
+
+// An account as listed by the `user list` command.
+pub struct UserOverview {
+  pub name: String,
+  pub gets_new_songs: bool,
+  pub songs: i64,
+  pub playlists: i64,
+}
+
+// Create an account. The first one takes over what a single-user instance had:
+// its playlists and all songs, including those that later scans find. Everybody
+// else starts empty and picks songs from the catalog.
+pub fn create_user(
+  conn: &Conn,
+  name: &str,
+  password_hash: &str,
+  now: i64,
+) -> rusqlite::Result<User> {
+  let tx = conn.unchecked_transaction()?;
+  let is_first: bool =
+    tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))?;
+  tx.execute(
+    "INSERT INTO users (name, password_hash, gets_new_songs, created_at)
+     VALUES (?1, ?2, ?3, ?4)",
+    params![name, password_hash, is_first, now],
+  )?;
+  let id = tx.last_insert_rowid();
+  if is_first {
+    tx.execute(
+      "UPDATE playlists SET user_id = ?1 WHERE user_id IS NULL",
+      params![id],
+    )?;
+    tx.execute(
+      "INSERT INTO user_tracks (user_id, path) SELECT ?1, path FROM tracks",
+      params![id],
+    )?;
+  }
+  tx.commit()?;
+  Ok(User {
+    id,
+    name: name.to_string(),
+  })
+}
+
+pub fn list_users(conn: &Conn) -> rusqlite::Result<Vec<UserOverview>> {
+  let mut stmt = conn.prepare(
+    "SELECT name, gets_new_songs,
+       (SELECT COUNT(*) FROM user_tracks WHERE user_id = users.id),
+       (SELECT COUNT(*) FROM playlists WHERE user_id = users.id)
+     FROM users ORDER BY id",
+  )?;
+  let rows = stmt.query_map([], |r| {
+    Ok(UserOverview {
+      name: r.get(0)?,
+      gets_new_songs: r.get(1)?,
+      songs: r.get(2)?,
+      playlists: r.get(3)?,
+    })
+  })?;
+  rows.collect()
+}
+
+// The account called `name` (ignoring ASCII case) and its password hash.
+pub fn find_user(
+  conn: &Conn,
+  name: &str,
+) -> rusqlite::Result<Option<(User, String)>> {
+  conn
+    .query_row(
+      "SELECT id, name, password_hash FROM users WHERE name = ?1",
+      params![name],
+      |r| {
+        Ok((
+          User {
+            id: r.get(0)?,
+            name: r.get(1)?,
+          },
+          r.get(2)?,
+        ))
+      },
+    )
+    .optional()
+}
+
+// Change a password and end the user's sessions, except the one it was changed
+// from (if any).
+pub fn set_password(
+  conn: &Conn,
+  user_id: i64,
+  password_hash: &str,
+  keep_session: Option<&str>,
+) -> rusqlite::Result<()> {
+  let tx = conn.unchecked_transaction()?;
+  tx.execute(
+    "UPDATE users SET password_hash = ?2 WHERE id = ?1",
+    params![user_id, password_hash],
+  )?;
+  tx.execute(
+    "DELETE FROM sessions WHERE user_id = ?1 AND token_hash IS NOT ?2",
+    params![user_id, keep_session],
+  )?;
+  tx.commit()
+}
+
+// Delete an account with its sessions, library and playlists (by cascade).
+pub fn delete_user(conn: &Conn, user_id: i64) -> rusqlite::Result<()> {
+  conn.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
+  Ok(())
+}
+
+// Record a session, and drop those created before `expired_before`.
+pub fn create_session(
+  conn: &Conn,
+  token_hash: &str,
+  user_id: i64,
+  now: i64,
+  expired_before: i64,
+) -> rusqlite::Result<()> {
+  conn.execute(
+    "DELETE FROM sessions WHERE created_at < ?1",
+    params![expired_before],
+  )?;
+  conn.execute(
+    "INSERT INTO sessions (token_hash, user_id, created_at)
+     VALUES (?1, ?2, ?3)",
+    params![token_hash, user_id, now],
+  )?;
+  Ok(())
+}
+
+pub fn session_user(
+  conn: &Conn,
+  token_hash: &str,
+  expired_before: i64,
+) -> rusqlite::Result<Option<User>> {
+  conn
+    .query_row(
+      "SELECT users.id, users.name
+       FROM sessions JOIN users ON users.id = sessions.user_id
+       WHERE token_hash = ?1 AND sessions.created_at >= ?2",
+      params![token_hash, expired_before],
+      |r| {
+        Ok(User {
+          id: r.get(0)?,
+          name: r.get(1)?,
+        })
+      },
+    )
+    .optional()
+}
+
+pub fn delete_session(conn: &Conn, token_hash: &str) -> rusqlite::Result<()> {
+  conn.execute(
+    "DELETE FROM sessions WHERE token_hash = ?1",
+    params![token_hash],
+  )?;
+  Ok(())
+}
+
+// Paths of the tracks in a user's library.
+pub fn load_library(
+  conn: &Conn,
+  user_id: i64,
+) -> rusqlite::Result<HashSet<String>> {
+  let mut stmt =
+    conn.prepare("SELECT path FROM user_tracks WHERE user_id = ?1")?;
+  let rows = stmt.query_map(params![user_id], |r| r.get(0))?;
+  rows.collect()
+}
+
+pub fn is_in_library(
+  conn: &Conn,
+  user_id: i64,
+  path: &str,
+) -> rusqlite::Result<bool> {
+  conn.query_row(
+    "SELECT EXISTS
+       (SELECT 1 FROM user_tracks WHERE user_id = ?1 AND path = ?2)",
+    params![user_id, path],
+    |r| r.get(0),
+  )
+}
+
+// Add tracks to a user's library; returns how many weren't in it yet.
+pub fn add_to_library(
+  conn: &Conn,
+  user_id: i64,
+  paths: &[String],
+) -> rusqlite::Result<usize> {
+  let tx = conn.unchecked_transaction()?;
+  let mut added = 0;
+  {
+    // Selecting from `tracks` skips a path that a concurrent scan just pruned,
+    // which would otherwise violate the foreign key.
+    let mut stmt = tx.prepare(
+      "INSERT OR IGNORE INTO user_tracks (user_id, path)
+       SELECT ?1, path FROM tracks WHERE path = ?2",
+    )?;
+    for path in paths {
+      added += stmt.execute(params![user_id, path])?;
+    }
+  }
+  tx.commit()?;
+  Ok(added)
+}
+
+// Remove tracks from a user's library; returns how many were in it.
+pub fn remove_from_library(
+  conn: &Conn,
+  user_id: i64,
+  paths: &[String],
+) -> rusqlite::Result<usize> {
+  let tx = conn.unchecked_transaction()?;
+  let mut removed = 0;
+  {
+    let mut stmt =
+      tx.prepare("DELETE FROM user_tracks WHERE user_id = ?1 AND path = ?2")?;
+    for path in paths {
+      removed += stmt.execute(params![user_id, path])?;
+    }
+  }
+  tx.commit()?;
+  Ok(removed)
+}
+
+// Add a track that a scan just found to the libraries that get new songs.
+pub fn add_new_track(conn: &Conn, path: &str) -> rusqlite::Result<()> {
+  conn.execute(
+    "INSERT OR IGNORE INTO user_tracks (user_id, path)
+     SELECT id, ?1 FROM users WHERE gets_new_songs",
+    params![path],
+  )?;
+  Ok(())
+}
+
+// Give everybody who has the track at `old_path` the one at `new_path` as well,
+// for a file that was moved on disk.
+pub fn copy_library_entries(
+  conn: &Conn,
+  old_path: &str,
+  new_path: &str,
+) -> rusqlite::Result<()> {
+  conn.execute(
+    "INSERT OR IGNORE INTO user_tracks (user_id, path)
+     SELECT user_id, ?2 FROM user_tracks WHERE path = ?1",
+    params![old_path, new_path],
+  )?;
   Ok(())
 }
 
@@ -1219,9 +1529,9 @@ mod tests {
         sort_order: None,
       },
     ];
-    save_playlists(&conn, &playlists).unwrap();
+    save_playlists(&conn, None, &playlists).unwrap();
 
-    let loaded = load_playlists(&conn).unwrap();
+    let loaded = load_playlists(&conn, None).unwrap();
     // Playlist insertion order is preserved via the `position` column...
     let names: Vec<&str> = loaded.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(names, vec!["Second", "First"]);
@@ -1264,6 +1574,7 @@ mod tests {
     let conn = pool.get().unwrap();
     save_playlists(
       &conn,
+      None,
       &[crate::Playlist {
         id: "old".to_string(),
         name: "Old".to_string(),
@@ -1282,6 +1593,7 @@ mod tests {
     // Saving a new set replaces the old; cascade clears orphaned tracks.
     save_playlists(
       &conn,
+      None,
       &[crate::Playlist {
         id: "new".to_string(),
         name: "New".to_string(),
@@ -1293,7 +1605,7 @@ mod tests {
     )
     .unwrap();
 
-    let loaded = load_playlists(&conn).unwrap();
+    let loaded = load_playlists(&conn, None).unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "new");
 
@@ -1331,7 +1643,7 @@ mod tests {
     // Re-running init_schema applies the one-time prefix-stripping migration.
     init_schema(&conn).unwrap();
 
-    let loaded = load_playlists(&conn).unwrap();
+    let loaded = load_playlists(&conn, None).unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "deadbeef");
     // The referencing track row was repointed to the stripped id, so the
@@ -1341,5 +1653,98 @@ mod tests {
       .query_row("SELECT playlist_id FROM playlist_tracks", [], |r| r.get(0))
       .unwrap();
     assert_eq!(child_id, "deadbeef");
+  }
+
+  #[test]
+  fn first_user_adopts_songs_and_playlists() {
+    let pool = temp_pool("first_user");
+    let conn = pool.get().unwrap();
+    for p in ["/m/a.mp3", "/m/b.mp3"] {
+      upsert_track(&conn, &sample_track(p)).unwrap();
+    }
+    let playlist = |id: &str| crate::Playlist {
+      id: id.to_string(),
+      name: id.to_string(),
+      tracks: vec![],
+      created_at: 1,
+      updated_at: 1,
+      sort_order: None,
+    };
+    save_playlists(&conn, None, &[playlist("p")]).unwrap();
+
+    let me = create_user(&conn, "me", "h", 1).unwrap();
+    let dad = create_user(&conn, "dad", "h", 2).unwrap();
+
+    assert_eq!(load_library(&conn, me.id).unwrap().len(), 2);
+    assert!(load_library(&conn, dad.id).unwrap().is_empty());
+
+    // Saving one user's playlists leaves the others' alone.
+    save_playlists(&conn, Some(dad.id), &[playlist("q")]).unwrap();
+    save_playlists(&conn, Some(dad.id), &[playlist("r")]).unwrap();
+    let ids = |owner| -> Vec<String> {
+      let playlists = load_playlists(&conn, owner).unwrap();
+      playlists.into_iter().map(|p| p.id).collect()
+    };
+    assert_eq!(ids(Some(me.id)), vec!["p"]);
+    assert_eq!(ids(Some(dad.id)), vec!["r"]);
+    assert!(ids(None).is_empty());
+
+    // Names are unique regardless of case.
+    assert!(create_user(&conn, "DAD", "h", 4).is_err());
+
+    // Deleting an account takes its data along, but not the songs.
+    delete_user(&conn, dad.id).unwrap();
+    assert!(ids(Some(dad.id)).is_empty());
+    assert!(load_library(&conn, dad.id).unwrap().is_empty());
+    assert_eq!(load_catalog(&conn).unwrap().tracks.len(), 2);
+  }
+
+  #[test]
+  fn library_survives_rescans_but_not_deletion() {
+    let pool = temp_pool("library");
+    let conn = pool.get().unwrap();
+    upsert_track(&conn, &sample_track("/m/a.mp3")).unwrap();
+    upsert_track(&conn, &sample_track("/m/new.mp3")).unwrap();
+    create_user(&conn, "me", "h", 1).unwrap();
+    let dad = create_user(&conn, "dad", "h", 1).unwrap();
+
+    let paths = ["/m/a.mp3".to_string(), "/m/unknown.mp3".to_string()];
+    assert_eq!(add_to_library(&conn, dad.id, &paths).unwrap(), 1);
+    assert_eq!(add_to_library(&conn, dad.id, &paths).unwrap(), 0);
+
+    // A changed file is upserted in place and keeps its place in libraries.
+    upsert_track(&conn, &sample_track("/m/a.mp3")).unwrap();
+    assert!(is_in_library(&conn, dad.id, "/m/a.mp3").unwrap());
+
+    // A moved one is copied over before its old row is pruned.
+    copy_library_entries(&conn, "/m/a.mp3", "/m/new.mp3").unwrap();
+    delete_track(&conn, "/m/a.mp3").unwrap();
+    assert_eq!(
+      load_library(&conn, dad.id).unwrap(),
+      HashSet::from(["/m/new.mp3".to_string()])
+    );
+    let new = ["/m/new.mp3".to_string()];
+    assert_eq!(remove_from_library(&conn, dad.id, &new).unwrap(), 1);
+    assert!(!is_in_library(&conn, dad.id, "/m/new.mp3").unwrap());
+  }
+
+  #[test]
+  fn sessions_expire_and_end_on_password_change() {
+    let pool = temp_pool("sessions");
+    let conn = pool.get().unwrap();
+    let me = create_user(&conn, "me", "h", 1).unwrap();
+    create_session(&conn, "one", me.id, 100, 0).unwrap();
+    create_session(&conn, "two", me.id, 200, 0).unwrap();
+
+    assert_eq!(session_user(&conn, "one", 100).unwrap(), Some(me.clone()));
+    assert_eq!(session_user(&conn, "one", 101).unwrap(), None);
+    assert_eq!(session_user(&conn, "other", 0).unwrap(), None);
+
+    set_password(&conn, me.id, "new", Some("two")).unwrap();
+    assert_eq!(session_user(&conn, "one", 0).unwrap(), None);
+    assert!(session_user(&conn, "two", 0).unwrap().is_some());
+    set_password(&conn, me.id, "newer", None).unwrap();
+    assert_eq!(session_user(&conn, "two", 0).unwrap(), None);
+    assert_eq!(find_user(&conn, "ME").unwrap().unwrap().1, "newer");
   }
 }

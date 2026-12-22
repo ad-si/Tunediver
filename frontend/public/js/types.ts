@@ -16,6 +16,8 @@ type Song = {
   // The file's date tag, as much of it as it carried: "1968", "1968-05" or
   // "1968-05-03". Absent when it carries none that parses.
   release_date?: string
+  // Whether the song is in the user's library. Absent without accounts.
+  in_library?: boolean
   // Technical audio properties, present only on the single-song detail
   // response and only when known (the server omits unknown fields).
   duration_secs?: number
@@ -56,6 +58,10 @@ type Artist = {
   // Present only on the single-artist response (/artists/<slug>), which
   // summarizes the artist's catalog entries; the list endpoint omits them.
   song_count?: number
+  // How many are in the user's library and in the whole catalog. Absent
+  // without accounts.
+  library_count?: number
+  catalog_count?: number
   // Oldest/newest release year among those songs. Absent when none of them
   // carries a date tag.
   first_year?: number

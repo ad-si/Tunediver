@@ -8,6 +8,9 @@ music_path = "music"
 # seconds (default 86400 = 1 day). 0 forces a scan on every startup. Override
 # per-deployment or via ROCKET_STARTUP_SCAN_MAX_AGE_SECS.
 startup_scan_max_age_secs = 86400
+# Whether the server has accounts and only answers logged-in users. Create them
+# with `tunediver-api user add NAME`.
+require_login = false
 
 [release]
 music_path = "/var/lib/tunediver/music"

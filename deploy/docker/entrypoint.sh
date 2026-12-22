@@ -13,6 +13,9 @@
 # from the machine being backed up fail. This container only reads, so it
 # can't damage the repository.
 #
+# `tunediver-entrypoint user …` instead manages the accounts (see
+# `tunediver-api user`), also while the container is running.
+#
 # Environment: BORG_REPO, BORG_MUSIC_PATH (path inside the archives, e.g.
 # Volumes/Card/Songs), optional BORG_PASSPHRASE, BORG_ARCHIVE_GLOB,
 # BORG_REMOTE_PATH, CHECK_INTERVAL (seconds, default 900).
@@ -28,10 +31,22 @@ DATA=/data
 MOUNTPOINT=/mnt/backup
 PORT=7313
 API="http://127.0.0.1:$PORT/api"
+API_TOKEN_FILE=/run/tunediver-api-token
 
 log() {
   echo "[tunediver] $*"
 }
+
+# Serve the music at its original absolute path (e.g. /Volumes/Card/Songs),
+# so the paths in a database seeded from the machine that was backed up stay
+# valid.
+MUSIC_PATH="/$BORG_MUSIC_PATH"
+export ROCKET_MUSIC_PATH=$MUSIC_PATH
+export ROCKET_DB_PATH=$DATA/tunediver.db
+
+if [ "${1:-}" = user ]; then
+  exec tunediver-api "$@"
+fi
 
 # ssh only accepts a key that nobody else can read; the bind-mounted one
 # carries the host's ownership, so use a private copy.
@@ -52,10 +67,6 @@ if [ -z "${BORG_PASSPHRASE:-}" ]; then
   unset BORG_PASSPHRASE
 fi
 
-# Serve the music at its original absolute path (e.g. /Volumes/Card/Songs),
-# so the paths in a database seeded from the machine that was backed up stay
-# valid.
-MUSIC_PATH="/$BORG_MUSIC_PATH"
 mkdir -p "$MOUNTPOINT" "$(dirname "$MUSIC_PATH")"
 ln -sfn "$MOUNTPOINT/$BORG_MUSIC_PATH" "$MUSIC_PATH"
 
@@ -115,10 +126,20 @@ until [ -d "$MOUNTPOINT/$BORG_MUSIC_PATH" ]; do
 done
 log "Music directory is mounted"
 
+# Lets this script and `deploy.sh status` use the scan endpoints without an
+# account. The prefix keeps Rocket from parsing an all-digit token as a number.
+api_token="token-$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+(umask 077 && printf 'Authorization: Bearer %s\n' "$api_token" \
+  > "$API_TOKEN_FILE")
+
+api() {
+  curl -sf -H "@$API_TOKEN_FILE" "$@"
+}
+
 ROCKET_ADDRESS=0.0.0.0 \
   ROCKET_PORT=$PORT \
-  ROCKET_MUSIC_PATH=$MUSIC_PATH \
-  ROCKET_DB_PATH=$DATA/tunediver.db \
+  ROCKET_REQUIRE_LOGIN=true \
+  ROCKET_API_TOKEN=$api_token \
   ROCKET_PLAYLISTS_PATH=$DATA/playlists.json \
   tunediver-api &
 server_pid=$!
@@ -131,14 +152,14 @@ rescan_if_needed() {
   if [ "$archive" = "$scanned" ]; then
     return
   fi
-  until curl -sf "$API/scan-status" > /dev/null; do
+  until api "$API/scan-status" > /dev/null; do
     sleep 2
   done
   log "Rescanning the library from archive $archive"
-  curl -sf -X POST "$API/reload" > /dev/null
+  api -X POST "$API/reload" > /dev/null
   while :; do
     # Unreachable means Tunediver died; the main loop notices.
-    status=$(curl -sf "$API/scan-status") || return
+    status=$(api "$API/scan-status") || return
     grep -q '"scanning":false' <<< "$status" && break
     sleep 10
   done

@@ -9,7 +9,14 @@ deploy:
 	./deploy.sh deploy
 
 
-# Upload a snapshot of the local database (FORCE=1 replaces playlists).
+# Manage the accounts, e.g. ARGS="add dad", ARGS=list
+.PHONY: user
+user:
+	./deploy.sh user $(ARGS)
+
+
+# Upload a snapshot of the local database (FORCE=1 replaces playlists and
+# accounts).
 .PHONY: seed-db
 seed-db:
 	./deploy.sh seed-db

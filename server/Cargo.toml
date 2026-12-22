@@ -17,3 +17,11 @@ rust-embed = "8"
 # itself is streamed to the browser untouched). The default features cover
 # flac/wav/ogg-vorbis; the rest of the library's formats need opting in.
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac"] }
+argon2 = { version = "0.5", features = ["std"] }
+sha2 = "0.10"
+
+# Password hashing is unusably slow unoptimized.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

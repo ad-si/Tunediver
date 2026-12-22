@@ -332,6 +332,7 @@ h3 {
 #genres:before,
 .row .play:before,
 .row .add:before,
+.row .library:before,
 .row .remove:before {
   content: "";
   display: inline-block;
@@ -453,6 +454,101 @@ h3 {
   color: var(--text-muted);
 }
 
+/* Login form, covering the whole page. */
+#login {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: var(--bg-body);
+}
+
+#loginForm {
+  max-width: 300px;
+  padding: 24px;
+}
+
+#loginForm h1 {
+  margin: 0 0 10px 0;
+  font-size: 24px;
+  font-weight: 300;
+  text-align: center;
+}
+
+#loginForm label,
+#passwordForm label {
+  display: block;
+  margin: 10px 0 4px 0;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* 16px keeps iOS from zooming into a focused field. */
+#loginForm input,
+#passwordForm input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  font: 16px "Arial", sans-serif;
+  color: var(--text-strong);
+  background-color: var(--bg-search);
+  border: 1px solid var(--border-button-bottom);
+  border-radius: 6px;
+}
+
+.formMessage {
+  margin: 10px 0;
+  font-size: 13px;
+  color: var(--accent-hover);
+}
+
+.formMessage:empty {
+  margin: 14px 0 0 0;
+}
+
+.formButton,
+#c4 .formButton {
+  float: none;
+  margin: 0;
+  padding: 8px 14px;
+  font-size: 13px;
+  color: var(--text-strong);
+  background-image:
+    linear-gradient(var(--bg-bubble-top), var(--bg-bubble-bottom));
+  border: 1px solid var(--border-button-bottom);
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.formButton:hover,
+#c4 .formButton:hover {
+  color: var(--accent-hover);
+}
+
+.formButton:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+#loginSubmit {
+  width: 100%;
+}
+
+/* Buttons to add or remove all songs of an artist or genre. */
+.libraryActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 14px 0;
+}
+
+.libraryActions:empty {
+  display: none;
+}
+
 /* Scan progress bar, shown under the rescan button while a scan runs. */
 #scanProgress {
   margin-top: 14px;
@@ -566,6 +662,33 @@ h3 {
 }
 
 #c1>button.active {
+  color: var(--accent);
+  background-color: var(--accent-soft);
+}
+
+/* Switch between the user's library and the whole catalog. */
+#scope {
+  display: flex;
+  margin: 14px 10px;
+  border: 1px solid var(--border-button-bottom);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#scope button {
+  flex: 1;
+  padding: 6px 10px;
+  color: var(--text-muted);
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+#scope button:hover {
+  background-color: var(--overlay-button-hover);
+}
+
+#scope button.selected {
   color: var(--accent);
   background-color: var(--accent-soft);
 }
@@ -769,6 +892,40 @@ input[type="search"] {
   right: 0;
 }
 
+/* Adds the row's song to the user's library, or shows by a checkmark that it is
+   there and removes it. Unlike the other row buttons it is always visible, as
+   it carries that state. Only rendered along with the whole catalog. */
+.row .library {
+  display: inline-block;
+  left: auto;
+  right: 4px;
+  color: var(--text-muted);
+}
+
+.row .library:hover {
+  color: var(--accent-hover);
+}
+
+.row .library.inLibrary {
+  color: var(--accent);
+}
+
+.row .library:before {
+  width: 14px;
+  height: 14px;
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12h14'/><path d='M12 5v14'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12h14'/><path d='M12 5v14'/></svg>");
+}
+
+.row .library.inLibrary:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>");
+}
+
+#wrapper.wholeCatalog .row a {
+  padding-right: 30px;
+}
+
 /* Per-track "Added At" date shown on the right of a playlist row. Sits left
    of the hover remove button; the row's title link reserves space for it —
    but only when the playlist actually has any dates (see .hasAddedDates,
@@ -814,6 +971,14 @@ input[type="search"] {
   font-size: 0.85em;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+
+#wrapper.wholeCatalog .hasReleaseDates .songRow a {
+  padding-right: 98px;
+}
+
+#wrapper.wholeCatalog .row .releaseDate {
+  right: 28px;
 }
 
 /* Manual Order track numbers. Sit inside the same 20px-wide gutter as the
@@ -1144,6 +1309,16 @@ input[type="search"] {
 #songMetadata:before {
   -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z'/><circle cx='7.5' cy='7.5' r='.5' fill='%23000'/></svg>");
   mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z'/><circle cx='7.5' cy='7.5' r='.5' fill='%23000'/></svg>");
+}
+
+#librarySong:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12h14'/><path d='M12 5v14'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12h14'/><path d='M12 5v14'/></svg>");
+}
+
+#librarySong.inLibrary:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M20 6 9 17l-5-5'/></svg>");
 }
 
 /* While a copy is being acknowledged, the glyph becomes a checkmark — the
@@ -1501,6 +1676,11 @@ input[type="search"] {
   #c1 input[type="search"] {
     flex: 1 1 100%;
     width: auto;
+    margin: 0;
+  }
+
+  #scope {
+    flex: 1 1 100%;
     margin: 0;
   }
 

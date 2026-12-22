@@ -3,13 +3,15 @@
 # straight out of a borg backup. Runs on your machine; see README.md
 # ("Docker Deployment behind Traefik").
 #
-# Usage: deploy.sh deploy | seed-db | status | logs
+# Usage: deploy.sh deploy | user | seed-db | status | logs
 #   deploy    Sync the sources to the server, build the image there and
 #             (re)start the container.
+#   user …    Manage the accounts: list, add, passwd, remove.
+#             Asks for the password where one is needed.
 #   seed-db   Upload a snapshot of your local database (playlists, cached tags,
 #             covers, waveforms) so the server needn't read every file over
 #             the network. Refuses to replace a server DB that has playlists
-#             unless FORCE=1.
+#             or accounts unless FORCE=1, as it deletes them all.
 #   status    Show the container, the mounted archive and the library scan.
 #   logs      Follow the container's logs.
 
@@ -36,13 +38,47 @@ on_server() {
 }
 
 # A line of the compose project's .env. Single quotes keep values literal
-# (bcrypt hashes are full of `$`), so values must not contain one.
+# (a passphrase may contain `$`), so values must not contain one.
 env_line() {
   if [[ "$2" == *"'"* ]]; then
     echo "$1 must not contain a single quote" >&2
     exit 1
   fi
   printf "%s='%s'\n" "$1" "$2"
+}
+
+# Run `tunediver-api user` in the container, passing on standard input.
+user_command() {
+  on_server "docker compose exec -T tunediver tunediver-entrypoint user \
+    $(printf '%q ' "$@")"
+}
+
+user() {
+  case "${1:-}" in
+    add | passwd)
+      local password repeated
+      read -rsp "Password: " password
+      echo
+      read -rsp "Repeat: " repeated
+      echo
+      if [ "$password" != "$repeated" ]; then
+        echo "The passwords differ" >&2
+        exit 1
+      fi
+      printf '%s\n' "$password" | user_command "$@"
+      ;;
+    *) user_command "$@" < /dev/null ;;
+  esac
+}
+
+# Without any account nobody could log in.
+ensure_first_account() {
+  local accounts
+  accounts=$(user_command list < /dev/null)
+  if [ -z "$accounts" ]; then
+    echo "==> Creating the account $AUTH_USER"
+    printf '%s\n' "$AUTH_PASSWORD" | user_command add "$AUTH_USER"
+  fi
 }
 
 deploy() {
@@ -77,14 +113,6 @@ deploy() {
     exit 1
   fi
 
-  # Traefik's basic auth takes bcrypt in the htpasswd flavor ($2y$).
-  local hash
-  # shellcheck disable=SC2016 # Python code, not shell
-  hash=$(AUTH_PASSWORD=$AUTH_PASSWORD uv run --quiet --with bcrypt python -c \
-    'import bcrypt, os
-print(bcrypt.hashpw(os.environ["AUTH_PASSWORD"].encode(),
-  bcrypt.gensalt()).decode().replace("$2b$", "$2y$", 1))')
-
   echo "==> Syncing sources to $HOST:$REMOTE_DIR"
   # shellcheck disable=SC2029 # expanded locally on purpose
   ssh "$HOST" "mkdir -p $REMOTE_DIR/src $REMOTE_DIR/data && \
@@ -101,7 +129,6 @@ print(bcrypt.hashpw(os.environ["AUTH_PASSWORD"].encode(),
     env_line TUNEDIVER_TRAEFIK_NETWORK "$TRAEFIK_NETWORK"
     env_line TUNEDIVER_TRAEFIK_ENTRYPOINT "$TRAEFIK_ENTRYPOINT"
     env_line TUNEDIVER_TRAEFIK_CERTRESOLVER "$TRAEFIK_CERTRESOLVER"
-    env_line TUNEDIVER_AUTH_USERS "$AUTH_USER:$hash"
     env_line TUNEDIVER_BORG_REPO "$BORG_REPO"
     env_line TUNEDIVER_BORG_MUSIC_PATH "$BORG_MUSIC_PATH"
     env_line TUNEDIVER_BORG_PASSPHRASE "${BORG_PASSPHRASE:-}"
@@ -113,6 +140,7 @@ print(bcrypt.hashpw(os.environ["AUTH_PASSWORD"].encode(),
 
   echo "==> Building the image and starting the container"
   on_server "docker compose up -d --build"
+  ensure_first_account
   echo
   echo "Deployed to https://$DOMAIN (mounting the archive can take minutes;"
   echo "follow it with: make logs)"
@@ -124,14 +152,18 @@ seed_db() {
     echo "Local database $local_db does not exist (set LOCAL_DB)" >&2
     exit 1
   fi
+  : "${AUTH_USER:?}" "${AUTH_PASSWORD:?AUTH_PASSWORD is empty}"
   if [ "${FORCE:-0}" != 1 ]; then
-    local count
-    count=$(on_server "docker compose exec -T tunediver sqlite3 \
+    local playlists accounts
+    playlists=$(on_server "docker compose exec -T tunediver sqlite3 \
       /data/tunediver.db 'SELECT count(*) FROM playlists' 2> /dev/null" \
       || echo 0)
-    if [ "${count:-0}" != 0 ]; then
-      echo "The server's database has $count playlist(s); run with FORCE=1" \
-        "to replace it anyway." >&2
+    accounts=$(user_command list < /dev/null | wc -l)
+    # The first account is recreated below.
+    if [ "${playlists:-0}" != 0 ] || [ "$accounts" -gt 1 ]; then
+      echo "The server's database has $playlists playlist(s) and" \
+        "$accounts account(s), which would be lost;" \
+        "run with FORCE=1 to replace it anyway." >&2
       exit 1
     fi
   fi
@@ -144,7 +176,9 @@ seed_db() {
     < "$snapshot"
   rm -rf "$(dirname "$snapshot")"
   # The entrypoint swaps it in on start, then reconciles it with the archive.
-  on_server "docker compose restart tunediver"
+  on_server "docker compose restart tunediver \
+    && while [ -e data/seed.db ]; do sleep 1; done"
+  ensure_first_account
   echo "Database replaced; a rescan against the archive follows."
 }
 
@@ -155,11 +189,12 @@ status() {
     'docker compose exec -T tunediver cat /run/tunediver-archive' || true)"
   echo "Scanned archive: $(on_server 'cat data/scanned-archive' || true)"
   echo "Scan status: $(on_server 'docker compose exec -T tunediver \
-    curl -s http://127.0.0.1:7313/api/scan-status' || true)"
+    curl -s -H @/run/tunediver-api-token http://127.0.0.1:7313/api/scan-status' || true)"
 }
 
 case "${1:-}" in
   deploy) deploy ;;
+  user) user "${@:2}" ;;
   seed-db) seed_db ;;
   status) status ;;
   logs) on_server "docker compose logs -f --tail 100" ;;

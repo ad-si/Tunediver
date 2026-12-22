@@ -36,8 +36,6 @@ services:
       traefik.http.routers.tunediver.rule: Host(`${TUNEDIVER_DOMAIN}`)
       traefik.http.routers.tunediver.entrypoints: ${TUNEDIVER_TRAEFIK_ENTRYPOINT}
       traefik.http.routers.tunediver.tls.certresolver: ${TUNEDIVER_TRAEFIK_CERTRESOLVER}
-      traefik.http.routers.tunediver.middlewares: tunediver-auth
-      traefik.http.middlewares.tunediver-auth.basicauth.users: ${TUNEDIVER_AUTH_USERS}
       traefik.http.services.tunediver.loadbalancer.server.port: "7313"
 
 networks:
