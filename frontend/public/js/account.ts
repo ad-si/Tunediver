@@ -40,7 +40,7 @@ function withSession(start: () => void): void {
     if (hasLibrary() && localStorage.getItem(SCOPE_KEY) === "all") {
       store.libraryScope = "all"
     }
-    start()
+    startOffline(start)
   })
 }
 

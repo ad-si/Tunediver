@@ -97,6 +97,20 @@ Everybody else starts with an empty library.
 Files that are moved or retagged stay in the libraries they are in.
 
 
+### Songs Stored in the Browser
+
+Songs can be downloaded to the browser, one at a time
+or all songs of an artist, genre or playlist at once.
+The last 15 songs played (for at least 10 seconds) are stored automatically.
+Stored songs play without loading them from the server again.
+The settings show how much space they take and can remove them all.
+
+Over HTTPS or on `localhost`, the app also starts without a connection
+and shows the lists and songs it has shown before.
+Browsers don't allow this on other plain HTTP addresses.
+There, stored songs still play, but the server must be reachable.
+
+
 ### Auto-start at Login on macOS
 
 A `launchd` LaunchAgent can start the server automatically whenever you

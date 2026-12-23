@@ -13,6 +13,7 @@
     ]
   },
   "include": [
-    "frontend/public/js/*.ts"
+    "frontend/public/js/*.ts",
+    "frontend/public/sw.ts"
   ]
 }

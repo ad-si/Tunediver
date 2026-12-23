@@ -333,6 +333,7 @@ h3 {
 .row .play:before,
 .row .add:before,
 .row .library:before,
+.row .download:before,
 .row .remove:before {
   content: "";
   display: inline-block;
@@ -537,12 +538,13 @@ h3 {
   width: 100%;
 }
 
-/* Buttons to add or remove all songs of an artist or genre. */
+/* Buttons for all songs of an artist, genre or playlist: to add them to the
+   library or remove them, and to download them. */
 .libraryActions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 0 0 14px 0;
+  margin: 10px 0 14px 0;
 }
 
 .libraryActions:empty {
@@ -764,7 +766,7 @@ input[type="search"] {
   display: block;
   height: 100%;
   padding-left: 40px;
-  padding-right: 20px;
+  padding-right: 26px;
   text-indent: -20px;
 }
 
@@ -898,7 +900,7 @@ input[type="search"] {
 .row .library {
   display: inline-block;
   left: auto;
-  right: 4px;
+  right: 24px;
   color: var(--text-muted);
 }
 
@@ -923,7 +925,65 @@ input[type="search"] {
 }
 
 #wrapper.wholeCatalog .row a {
-  padding-right: 30px;
+  padding-right: 50px;
+}
+
+/* Downloads the row's song to the browser. Shown on hover like the play button,
+   but always once there is a state to show: loading, stored or failed. A cached
+   song, which was only stored because it was played recently, is muted. */
+.row .download {
+  left: auto;
+  right: 4px;
+  color: var(--text-muted);
+}
+
+.playlistRow .download {
+  right: 20px;
+}
+
+.row .download:not([data-download-state="none"]),
+.row.playing:hover .download,
+.row.playing.highlight .download {
+  display: inline-block;
+}
+
+.row .download[data-download-state="downloaded"] {
+  color: var(--accent);
+}
+
+.row .download:hover {
+  color: var(--accent-hover);
+}
+
+.row .download:before {
+  width: 14px;
+  height: 14px;
+}
+
+.row .download:before,
+#downloadSong:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 15V3'/><path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/><path d='m7 10 5 5 5-5'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 15V3'/><path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/><path d='m7 10 5 5 5-5'/></svg>");
+}
+
+.row .download[data-download-state="cached"]:before,
+.row .download[data-download-state="downloaded"]:before,
+#downloadSong[data-download-state="downloaded"]:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 8v8'/><path d='m8 12 4 4 4-4'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 8v8'/><path d='m8 12 4 4 4-4'/></svg>");
+}
+
+.row .download[data-download-state="pending"]:before,
+#downloadSong[data-download-state="pending"]:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M21 12a9 9 0 1 1-6.219-8.56'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M21 12a9 9 0 1 1-6.219-8.56'/></svg>");
+  animation: reload-spin 0.8s linear infinite;
+}
+
+.row .download[data-download-state="failed"]:before,
+#downloadSong[data-download-state="failed"]:before {
+  -webkit-mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 8v4'/><path d='M12 16h.01'/></svg>");
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='10'/><path d='M12 8v4'/><path d='M12 16h.01'/></svg>");
 }
 
 /* Per-track "Added At" date shown on the right of a playlist row. Sits left
@@ -932,12 +992,12 @@ input[type="search"] {
    toggled in renderTracks). Without dates the base .row a padding applies, so
    the title extends to just short of the hover remove button. */
 .hasAddedDates .playlistRow a {
-  padding-right: 96px;
+  padding-right: 116px;
 }
 
 .row .added {
   position: absolute;
-  right: 24px;
+  right: 44px;
   top: 0;
   height: 100%;
   color: var(--text-muted);
@@ -949,11 +1009,10 @@ input[type="search"] {
 /* Per-track release date on the right of an artist's song row. Scoped to
    .songRow so a stale container class can't reserve the gutter in the playlist
    or genre lists that share #c3; the padding applies only when the artist
-   actually has dated tracks (see .hasReleaseDates, toggled in printObj.songs).
-   No hover button sits on that edge here, so it reaches closer to the border
-   than the playlist's "Added At" column. */
+   actually has dated tracks (see .hasReleaseDates, toggled in
+   printObj.songs). */
 .hasReleaseDates .songRow a {
-  padding-right: 78px;
+  padding-right: 98px;
 }
 
 /* Fixed-width and left-aligned rather than shrink-wrapped to the right edge,
@@ -962,7 +1021,7 @@ input[type="search"] {
    hyphens) with room to spare. */
 .row .releaseDate {
   position: absolute;
-  right: 8px;
+  right: 28px;
   top: 0;
   width: 10ch;
   height: 100%;
@@ -974,11 +1033,11 @@ input[type="search"] {
 }
 
 #wrapper.wholeCatalog .hasReleaseDates .songRow a {
-  padding-right: 98px;
+  padding-right: 118px;
 }
 
 #wrapper.wholeCatalog .row .releaseDate {
-  right: 28px;
+  right: 48px;
 }
 
 /* Manual Order track numbers. Sit inside the same 20px-wide gutter as the

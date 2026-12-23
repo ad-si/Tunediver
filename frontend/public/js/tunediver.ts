@@ -432,6 +432,7 @@ function renderSearchResults(): void {
           ["button#.play"],
           [link],
           ...libraryButtons(item, artistSlug).map((button) => [button]),
+          ...downloadButtons(item).map((button) => [button]),
         ]
       ).rootElement)
     })
@@ -603,12 +604,13 @@ function playSong(
   }
 
   try {
-    // Create a new Audio object with the song source
-    const newAudio = new Audio(song.src)
+    // Gets its source from loadAudio below
+    const newAudio = new Audio()
 
     // Wire the fresh audio to the store + player UI (play/pause/ended drive
     // store.playState and auto-advance) before swapping it in.
     attachAudioListeners(newAudio)
+    storeWhenPlayed(newAudio, song.src)
 
     // Set the volume to match the current volume
     newAudio.volume = audio.volume
@@ -651,9 +653,9 @@ function playSong(
     }
 
     // Update UI and optionally start playing
-    if (autoplay) {
-      playpause()
-    }
+    loadAudio(newAudio, song.src, () => {
+      if (autoplay) setPlayingState("playing")
+    })
     // Player info is Artist - Title, both taken from the audio file's
     // embedded tags (track_artist / title). Each credited artist is a separate
     // link to its own artist page (track_artists carries the split list);
@@ -2283,6 +2285,9 @@ const printObj = {
                 artist.library_count || 0,
                 artist.catalog_count || 0,
               ).map((node) => [node]),
+              ...downloadAllNodes((use) => {
+                ajax<Song[]>(scoped(`/artists/${slug}/songs`), use)
+              }).map((node) => [node]),
               // Every genre this artist's songs are tagged with, as a badge
               // carrying how many of them use it. Clicking one opens that
               // genre's song list.
@@ -2389,6 +2394,7 @@ const printObj = {
             [link],
             [released],
             ...libraryButtons(song, artistSlug).map((button) => [button]),
+            ...downloadButtons(song).map((button) => [button]),
           ]
         ).rootElement
         $("c3").appendChild(row)
@@ -2528,6 +2534,7 @@ const printObj = {
                       { "title": "Whether this song is among yours" },
                       ["span.songActionLabel", librarySongLabel(songData)]]]
                   : []),
+                ...downloadActionNodes(songData).map((node) => [node]),
                 ["button#copySong.songAction",
                   {
                     "title": "Copy “Artist - Title” to the clipboard",
@@ -2728,6 +2735,7 @@ const printObj = {
               [play],
               [link],
               ...libraryButtons(song, artistSlug).map((button) => [button]),
+              ...downloadButtons(song).map((button) => [button]),
             ],
           ]
         )
@@ -2933,6 +2941,7 @@ const printObj = {
                 : []),
               [link],
               [added],
+              ...downloadButtons(track).map((button) => [button]),
               [remove],
             ]
           ).rootElement
@@ -3010,6 +3019,8 @@ const printObj = {
                   ? "1 track"
                   : playlist.tracks.length + " tracks"
               ],
+              ...downloadAllNodes((use) => use(playlist.tracks))
+                .map((node) => [node]),
               ["div#playlistSort",
                 ["span#sortLabel", "Sort:"],
                 ["button#.sortBtn", { "data-sort": "index" }, "Manual Order"],
@@ -3173,6 +3184,7 @@ const printObj = {
               [play],
               [link],
               ...libraryButtons(song, artistSlug).map((button) => [button]),
+              ...downloadButtons(song).map((button) => [button]),
             ]
           ]
         )
@@ -3245,6 +3257,8 @@ const printObj = {
                 songs.filter((song) => song.in_library).length,
                 songs.length,
               ).map((node) => [node]),
+              ...downloadAllNodes((use) => use(songs))
+                .map((node) => [node]),
             ],
           ]
         ]
@@ -3329,6 +3343,7 @@ function viewController(): Record<string, Function> {
                       { "title": "Export playlists to a JSON file" },
                       "Export playlists"]
                   ],
+                  ...storageSettingsNodes(),
                   ...accountSettingsNodes()
                 ]
               ]
@@ -3359,6 +3374,7 @@ function viewController(): Record<string, Function> {
         ]
       )
 
+      wireStorageSettings()
       wireAccountSettings()
       wireScopeSwitch()
 

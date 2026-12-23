@@ -33,6 +33,7 @@
 ## Project Structure
 
 - `frontend/` — TypeScript sources in `public/js/`, plain CSS in `public/css/`, assets in `public/img/`
+- Songs in the browser: `offline.ts` stores downloads and the last 15 played songs in IndexedDB (one database per account) and renders the download buttons. `playSong` loads audio through its `loadAudio`. `public/sw.ts` is a network-first service worker that keeps the app and its JSON responses for offline use (secure contexts only). New frontend scripts must be added to its `APP_FILES`
 - `server/` — Rust/Rocket backend in `src/main.rs`; config in `Rocket.toml`
 - Accounts: `server/src/users.rs` (guards, login, library endpoints, `tunediver-api user …` CLI), only active with `ROCKET_REQUIRE_LOGIN=true` (Docker deployment; local instances have none). `tracks` is the shared catalog, `user_tracks` each user's library, `playlists.user_id` the owner (NULL without accounts). Every API route needs a `Viewer`, `View` or `Maintainer` guard; `account_tests.rs` checks that. Frontend part in `account.ts`; wrap catalog list URLs in `scoped()`
 - `desktop/` — Tauri 2 scaffold, not yet integrated

@@ -22,7 +22,7 @@ build: public/js/shaven.js
 # Remove generated JS (tsc output + the copied shaven bundle); sources are .ts.
 .PHONY: clean
 clean:
-	rm -f public/js/*.js public/js/*.js.map
+	rm -f public/js/*.js public/js/*.js.map public/sw.js public/sw.js.map
 
 
 # Copy shaven from node_modules and append a line to unwrap the default export
