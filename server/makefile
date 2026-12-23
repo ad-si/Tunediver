@@ -91,7 +91,14 @@ test: build
 		| grep -qi '^content-range: bytes 10-109/'; \
 	test "$$(curl -s -o /dev/null -w '%{http_code}' \
 		-H 'Range: bytes=999999999-' "$$SONG")" = 416; \
-	echo "200, 206 and 416 as expected"; \
+	ETAG="$$(curl -s -D - -o /dev/null "$$SONG" | tr -d '\r' \
+		| sed -n 's/^etag: //Ip')"; \
+	test -n "$$ETAG"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code} %{size_download}' \
+		-H "If-None-Match: $$ETAG" "$$SONG")" = "304 0"; \
+	test "$$(curl -s -o /dev/null -w '%{http_code}' \
+		-H 'Range: bytes=10-109' -H 'If-Range: "old"' "$$SONG")" = 200; \
+	echo "200, 206, 304 and 416 as expected"; \
 	echo "# Get every tag stored in a song's file"; \
 	http GET \
 		"http://127.0.0.1:$(TEST_PORT)/api/artists/Fred/songs/Binary%20Dreams/metadata"; \

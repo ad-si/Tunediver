@@ -185,16 +185,39 @@ function loadAudio(
   request.onerror = () => load(undefined)
 }
 
-// Store the song once it has been played for a while.
+// Stores the current song, if it has been played for long enough.
+let storeIfPlayed: () => void = () => {}
+
+// Store the song once it has been played for a while and the browser has loaded
+// all of it. Then Chromium takes the file from its HTTP cache, while it would
+// load a partly streamed one again from the start. (Safari always does.) If
+// another song is played before that, store it anyway.
 function storeWhenPlayed(element: HTMLAudioElement, src: string): void {
-  const check = (e: Event): void => {
-    if (e.type !== "ended" && element.currentTime < PLAYED_AFTER_SECONDS) return
+  storeIfPlayed()
+  let played = false
+
+  const store = (): void => {
     element.removeEventListener("timeupdate", check)
     element.removeEventListener("ended", check)
-    songPlayed(src)
+    storeIfPlayed = () => {}
+    if (played) songPlayed(src)
   }
+  const check = (e: Event): void => {
+    const ended = e.type === "ended"
+    if (ended || element.currentTime >= PLAYED_AFTER_SECONDS) played = true
+    if (ended || (played && isFullyLoaded(element))) store()
+  }
+  storeIfPlayed = store
   element.addEventListener("timeupdate", check)
   element.addEventListener("ended", check)
+}
+
+// Whether an audio element has loaded its file up to the end.
+function isFullyLoaded(element: HTMLAudioElement): boolean {
+  const { buffered, duration } = element
+  return buffered.length > 0
+    // The two can differ by a fraction of a second.
+    && buffered.end(buffered.length - 1) >= duration - 0.5
 }
 
 function songPlayed(src: string): void {

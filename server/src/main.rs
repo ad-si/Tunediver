@@ -3068,7 +3068,9 @@ fn static_files(
 // — it carries slugs, not filesystem paths. Honors a single-range `Range`
 // header with 206 Partial Content: browsers request ranges to seek, and
 // without them every seek re-downloads the whole file (Safari won't seek at
-// all), which hurts most when the music comes over a network.
+// all), which hurts most when the music comes over a network. The ETag lets the
+// browser reuse what it has already streamed, once it has asked whether the
+// file is still the same.
 #[get("/<artist>/<song>", rank = 5)]
 async fn get_music_file(
   artist: &str,
@@ -3086,8 +3088,11 @@ async fn get_music_file(
     track.path.clone()
   };
   let mut file = rocket::tokio::fs::File::open(&track_path).await.ok()?;
-  let len = file.metadata().await.ok()?.len();
-  let range = range.resolve(len);
+  let metadata = file.metadata().await.ok()?;
+  let len = metadata.len();
+  let etag = audio_etag(metadata.modified().ok(), len);
+  let not_modified = range.has_current(&etag);
+  let range = range.resolve(len, &etag);
   if let ByteRange::Partial { start, .. } = range {
     file.seek(std::io::SeekFrom::Start(start)).await.ok()?;
   }
@@ -3099,7 +3104,18 @@ async fn get_music_file(
     len,
     range,
     content_type,
+    etag,
+    not_modified,
   })
+}
+
+// Identifies a version of an audio file. Changes whenever the file does, going
+// by the same mtime and size the scan looks at.
+fn audio_etag(modified: Option<SystemTime>, len: u64) -> String {
+  let mtime = modified
+    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+    .map_or(0, |d| d.as_nanos());
+  format!("\"{mtime:x}-{len:x}\"")
 }
 
 // What a request's `Range` header asks of a file, resolved against its length.
@@ -3169,21 +3185,32 @@ fn parse_byte_range(header: Option<&str>, len: u64) -> ByteRange {
   }
 }
 
-// The `Range` and `If-Range` headers of a request.
+// The headers of a request that say which part of a file it is for, and which
+// version of the file the client already has.
 struct RangeRequest {
   range: Option<String>,
-  has_if_range: bool,
+  if_range: Option<String>,
+  if_none_match: Option<String>,
 }
 
 impl RangeRequest {
-  fn resolve(&self, len: u64) -> ByteRange {
-    // `If-Range` makes the range conditional on a validator (ETag or
-    // Last-Modified). These responses carry none, so no validator can match:
-    // per the RFC, the client then gets the whole file.
-    if self.has_if_range {
+  fn resolve(&self, len: u64, etag: &str) -> ByteRange {
+    // `If-Range` asks for the range only if the file is still the version the
+    // client has a part of, and for the whole file otherwise.
+    if self.if_range.as_deref().is_some_and(|value| value != etag) {
       return ByteRange::Full;
     }
     parse_byte_range(self.range.as_deref(), len)
+  }
+
+  // Whether the client already has this version of what it asks for.
+  fn has_current(&self, etag: &str) -> bool {
+    self.if_none_match.as_deref().is_some_and(|value| {
+      value
+        .split(',')
+        .map(|tag| tag.trim())
+        .any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag)
+    })
   }
 }
 
@@ -3197,7 +3224,8 @@ impl<'r> rocket::request::FromRequest<'r> for RangeRequest {
     let headers = req.headers();
     rocket::request::Outcome::Success(RangeRequest {
       range: headers.get_one("Range").map(str::to_string),
-      has_if_range: headers.contains("If-Range"),
+      if_range: headers.get_one("If-Range").map(str::to_string),
+      if_none_match: headers.get_one("If-None-Match").map(str::to_string),
     })
   }
 }
@@ -3209,6 +3237,9 @@ struct AudioFileResponse {
   len: u64,
   range: ByteRange,
   content_type: Option<ContentType>,
+  etag: String,
+  // Answer 304 without a body.
+  not_modified: bool,
 }
 
 // A span of a file: the next `n` bytes from its current position. Rocket
@@ -3257,6 +3288,12 @@ impl<'r> rocket::response::Responder<'r, 'static> for AudioFileResponse {
 
     let mut response = rocket::Response::build();
     response.raw_header("Accept-Ranges", "bytes");
+    response.raw_header("ETag", self.etag);
+    // Only for this user, and only after checking the ETag.
+    response.raw_header("Cache-Control", "private, no-cache");
+    if self.not_modified {
+      return response.status(Status::NotModified).ok();
+    }
     if let Some(content_type) = self.content_type {
       response.header(content_type);
     }
@@ -3541,11 +3578,32 @@ mod tests {
     assert_eq!(range("bytes=+1-2"), Full);
     assert_eq!(range("bytes=-"), Full);
 
-    let if_range = RangeRequest {
+    // `If-Range`: only a range of the version the client knows.
+    let request = |if_range: &str| RangeRequest {
       range: Some("bytes=0-99".to_string()),
-      has_if_range: true,
+      if_range: Some(if_range.to_string()),
+      if_none_match: None,
     };
-    assert_eq!(if_range.resolve(1000), Full);
+    let part = Partial { start: 0, end: 99 };
+    assert_eq!(request("\"a\"").resolve(1000, "\"a\""), part);
+    assert_eq!(request("\"old\"").resolve(1000, "\"a\""), Full);
+  }
+
+  #[test]
+  fn if_none_match_recognizes_the_current_version() {
+    let has_current = |header: Option<&str>| {
+      RangeRequest {
+        range: None,
+        if_range: None,
+        if_none_match: header.map(str::to_string),
+      }
+      .has_current("\"a\"")
+    };
+    assert!(has_current(Some("\"a\"")));
+    assert!(has_current(Some("\"b\", W/\"a\"")));
+    assert!(has_current(Some("*")));
+    assert!(!has_current(Some("\"b\"")));
+    assert!(!has_current(None));
   }
 
   #[test]
